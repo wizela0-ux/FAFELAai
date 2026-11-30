@@ -30,11 +30,14 @@ def run_web_server():
 
 
 # ==========================================
-# 2. FIREBASE REALTIME DATABASE CONFIG & HELPERS
+# 2. CONFIG & FIREBASE REALTIME DATABASE HELPERS
 # ==========================================
 FIREBASE_DB_URL = os.environ.get(
     "FIREBASE_DB_URL", "https://faf-quiz-default-rtdb.firebaseio.com"
 ).rstrip("/")
+
+ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "Wizzela").lstrip("@").strip()
 
 INITIAL_UNIT_1_DATA = {
     "title": "Unit 1: Sequences & Series",
@@ -227,6 +230,34 @@ TEXTS = {
     "enter_4digit_code": "🔑 Please enter your 4-digit student code to view your result:",
     "invalid_4digit_code": "⚠️ Invalid code format. Please enter a 4-digit code (e.g., 1234):",
     "code_not_found": "⚠️ No student record found for code {} in this selection.",
+    # About Us & Feedback texts
+    "about_text": (
+        "ℹ️ About FAF Quiz\n\n"
+        "FAF Quiz is an educational Telegram bot built to help Grade 9–12 students practice "
+        "subject questions, track their learning progress, and check school/class results in one organized place.\n\n"
+        "What You Can Do:\n"
+        "• 📚 Quiz: Practice by grade, stream (Natural & Social Science), subject, and unit, with answer reviews and clear explanations.\n"
+        "• 📊 Result: View your personal quiz history and check grade/section results (including Top rankings when finalized and personal results via your 4-digit code).\n"
+        "• 💬 Support: Reach out for help, report issues, or ask questions.\n\n"
+        "Built for focused study and steady improvement."
+    ),
+    "btn_feedback": "✍️ Feedback",
+    "feedback_prompt": "✍️ Please write your feedback or review about FAF Quiz below:",
+    "feedback_sent": "✅ Thank you! Your feedback has been sent.",
+    "admin_chat_missing": "⚠️ Feedback/Support channel is not configured yet. Please contact the admin directly.",
+    # Support texts
+    "support_text": (
+        "💬 Support & Help Center\n\n"
+        "Quick Help:\n"
+        "• How to practice: Tap 📚 Quiz → Grade → Stream (11–12) → Subject → Unit.\n"
+        "• How to check class results: Tap 📊 Result → Grade Result → Grade & Section → enter your 4-digit student code.\n"
+        "• Need your 4-digit code? Ask your teacher or contact support below.\n\n"
+        "If you have a question or issue, tap Ask Support below and we will reply directly to you here:"
+    ),
+    "btn_ask_support": "📩 Ask Support",
+    "btn_direct_contact": "👤 Direct Contact",
+    "support_prompt": "📩 Please describe your question or issue below. Our support team will reply directly to you:",
+    "support_sent": "✅ Your support message has been sent! You will receive a reply here soon.",
 }
 
 GRADE_9_10_SUBJECTS = [
@@ -287,6 +318,13 @@ async def cleanup_prompt_message(context: ContextTypes.DEFAULT_TYPE, chat_id: in
             await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
         except Exception:
             pass
+
+
+def clear_input_states(context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("waiting_for_custom_count", None)
+    context.user_data.pop("waiting_for_student_code", None)
+    context.user_data.pop("waiting_for_feedback", None)
+    context.user_data.pop("waiting_for_support", None)
 
 
 async def edit_or_send(update: Update, text: str, reply_markup=None):
@@ -424,8 +462,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop("waiting_for_custom_count", None)
-    context.user_data.pop("waiting_for_student_code", None)
+    clear_input_states(context)
     if update.effective_chat:
         await cleanup_prompt_message(context, update.effective_chat.id)
 
@@ -449,7 +486,7 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 6. QUIZ FLOW (PRESERVED & CLEAN)
 # ==========================================
 async def open_grade_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop("waiting_for_custom_count", None)
+    clear_input_states(context)
     if update.effective_chat:
         await cleanup_prompt_message(context, update.effective_chat.id)
 
@@ -639,7 +676,6 @@ async def render_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     feedback = TEXTS["good_job"] if percent >= 75 else TEXTS["keep_trying"]
     header = TEXTS["quiz_finished"].format(correct_count, q_count, percent, feedback)
 
-    # Auto-save to Firebase user history
     user = update.effective_user
     if user and q_count > 0:
         sub_code = context.user_data.get("selected_sub", "math")
@@ -673,7 +709,7 @@ async def render_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 7. RESULT FLOW (QUIZ HISTORY & GRADE RESULT)
 # ==========================================
 async def open_result_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop("waiting_for_student_code", None)
+    clear_input_states(context)
     if update.effective_chat:
         await cleanup_prompt_message(context, update.effective_chat.id)
 
@@ -709,7 +745,7 @@ async def open_quiz_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
 
     keyboard: list[list[InlineKeyboardButton]] = []
-    for idx, (attempt_id, rec) in enumerate(attempts[:10]):
+    for idx, (_, rec) in enumerate(attempts[:10]):
         subj = rec.get("subject_label", "Subject")
         score = rec.get("score", 0)
         total = rec.get("total", 0)
@@ -738,7 +774,7 @@ async def open_history_detail(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def open_grade_result_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop("waiting_for_student_code", None)
+    clear_input_states(context)
     if update.effective_chat:
         await cleanup_prompt_message(context, update.effective_chat.id)
 
@@ -758,7 +794,6 @@ async def open_grade_result_menu(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def open_top_in_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Top in All is only released once all grades, sections, and subjects are closed/completed."""
     meta = db_get("/school_results/meta") or {}
     all_closed = bool(meta.get("all_closed", False))
 
@@ -774,7 +809,7 @@ async def open_top_in_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def open_grade_sections_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str):
     context.user_data["res_selected_grade"] = grade
-    context.user_data.pop("waiting_for_student_code", None)
+    clear_input_states(context)
     if update.effective_chat:
         await cleanup_prompt_message(context, update.effective_chat.id)
 
@@ -800,7 +835,6 @@ async def open_grade_sections_menu(update: Update, context: ContextTypes.DEFAULT
 
 
 async def open_top_in_grade(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str):
-    """Top in Grade is released only when all sections/results for that grade are closed."""
     meta = db_get("/school_results/meta") or {}
     grades_closed = meta.get("grades_closed") or {}
     is_closed = bool(grades_closed.get(str(grade), False))
@@ -818,7 +852,7 @@ async def open_top_in_grade(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 async def open_section_options(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str, sec_code: str):
     context.user_data["res_selected_grade"] = grade
     context.user_data["res_selected_section"] = sec_code
-    context.user_data.pop("waiting_for_student_code", None)
+    clear_input_states(context)
 
     sec_data = db_get(f"/school_results/sections/grade_{grade}/{sec_code}")
     if not isinstance(sec_data, dict) or not sec_data.get("released", False):
@@ -838,7 +872,6 @@ async def open_section_options(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def open_top_in_section(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str, sec_code: str):
-    """Top in Section/Class is released only when the section's results are marked closed/completed."""
     sec_data = db_get(f"/school_results/sections/grade_{grade}/{sec_code}") or {}
     is_closed = bool(sec_data.get("closed", False))
 
@@ -877,6 +910,7 @@ async def prompt_4digit_code_input(
     mode: str,
     subject_code: str | None = None,
 ):
+    clear_input_states(context)
     context.user_data["waiting_for_student_code"] = {
         "grade": grade,
         "section": sec_code,
@@ -949,7 +983,11 @@ async def lookup_and_show_student_result(update: Update, context: ContextTypes.D
             for s_code, s_val in all_subj_scores.items():
                 s_label = SUBJECT_NAME_MAP.get(s_code, s_code.upper())
                 if isinstance(s_val, list):
-                    latest = s_val[-1].get("score", s_val[-1]) if s_val and isinstance(s_val[-1], dict) else (s_val[-1] if s_val else "N/A")
+                    latest = (
+                        s_val[-1].get("score", s_val[-1])
+                        if s_val and isinstance(s_val[-1], dict)
+                        else (s_val[-1] if s_val else "N/A")
+                    )
                     lines.append(f"• {s_label}: {latest}")
                 else:
                     lines.append(f"• {s_label}: {s_val}")
@@ -958,7 +996,141 @@ async def lookup_and_show_student_result(update: Update, context: ContextTypes.D
 
 
 # ==========================================
-# 8. CALLBACK ROUTER & TEXT INPUT HANDLER
+# 8. ABOUT US (FEEDBACK) & SUPPORT (WITH ADMIN REPLY)
+# ==========================================
+async def open_about_us(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    clear_input_states(context)
+    if update.effective_chat:
+        await cleanup_prompt_message(context, update.effective_chat.id)
+
+    keyboard = [
+        [InlineKeyboardButton(TEXTS["btn_feedback"], callback_data="about_feedback")],
+        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="main_menu")],
+    ]
+    await edit_or_send(update, TEXTS["about_text"], InlineKeyboardMarkup(keyboard))
+
+
+async def prompt_feedback_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    clear_input_states(context)
+    context.user_data["waiting_for_feedback"] = True
+    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_about")]]
+    await edit_or_send(update, TEXTS["feedback_prompt"], InlineKeyboardMarkup(keyboard))
+
+
+async def open_support_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    clear_input_states(context)
+    if update.effective_chat:
+        await cleanup_prompt_message(context, update.effective_chat.id)
+
+    keyboard = [
+        [InlineKeyboardButton(TEXTS["btn_ask_support"], callback_data="support_ask")],
+        [InlineKeyboardButton(TEXTS["btn_direct_contact"], url=f"https://t.me/{ADMIN_USERNAME}")],
+        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="main_menu")],
+    ]
+    await edit_or_send(update, TEXTS["support_text"], InlineKeyboardMarkup(keyboard))
+
+
+async def prompt_support_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    clear_input_states(context)
+    context.user_data["waiting_for_support"] = True
+    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_support")]]
+    await edit_or_send(update, TEXTS["support_prompt"], InlineKeyboardMarkup(keyboard))
+
+
+async def forward_feedback_to_admin_chat(update: Update, context: ContextTypes.DEFAULT_TYPE, msg_text: str):
+    """Sends feedback (username + message) to ADMIN_CHAT_ID only."""
+    user = update.effective_user
+    username_str = f"@{user.username}" if (user and user.username) else (user.first_name if user else "Unknown")
+
+    if ADMIN_CHAT_ID:
+        outbound = (
+            f"📝 New Feedback\n"
+            f"User: {username_str}\n\n"
+            f"{msg_text}"
+        )
+        try:
+            await context.bot.send_message(chat_id=int(ADMIN_CHAT_ID), text=outbound)
+            reply_msg = TEXTS["feedback_sent"]
+        except Exception as e:
+            print(f"[Feedback Send Error] {e}")
+            reply_msg = TEXTS["admin_chat_missing"]
+    else:
+        reply_msg = TEXTS["admin_chat_missing"]
+
+    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_about")]]
+    await edit_or_send(update, reply_msg, InlineKeyboardMarkup(keyboard))
+
+
+async def forward_support_to_admin_chat(update: Update, context: ContextTypes.DEFAULT_TYPE, msg_text: str):
+    """Sends support ticket (name, username, message) to ADMIN_CHAT_ID and maps message_id for direct admin reply."""
+    user = update.effective_user
+    if not user:
+        return
+
+    full_name = user.full_name or user.first_name or "Student"
+    username_str = f"@{user.username}" if user.username else "No username"
+
+    if ADMIN_CHAT_ID:
+        outbound = (
+            f"🆘 Support Request\n"
+            f"Name: {full_name}\n"
+            f"Username: {username_str}\n\n"
+            f"Message:\n{msg_text}\n\n"
+            f"↩️ Reply directly to this message to answer the student."
+        )
+        try:
+            sent_to_group = await context.bot.send_message(chat_id=int(ADMIN_CHAT_ID), text=outbound)
+            # Store mapping in Firebase so replying to this message forwards the answer to the user
+            db_put(
+                f"/support_tickets/{sent_to_group.message_id}",
+                {
+                    "user_id": user.id,
+                    "name": full_name,
+                    "username": username_str,
+                    "timestamp": datetime.utcnow().isoformat(),
+                },
+            )
+            reply_msg = TEXTS["support_sent"]
+        except Exception as e:
+            print(f"[Support Send Error] {e}")
+            reply_msg = TEXTS["admin_chat_missing"]
+    else:
+        reply_msg = TEXTS["admin_chat_missing"]
+
+    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_support")]]
+    await edit_or_send(update, reply_msg, InlineKeyboardMarkup(keyboard))
+
+
+async def handle_admin_group_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Forwards admin replies in ADMIN_CHAT_ID back to the student who submitted the support request."""
+    message = update.message
+    if not message or not message.reply_to_message or not ADMIN_CHAT_ID:
+        return
+
+    if str(message.chat_id) != str(ADMIN_CHAT_ID):
+        return
+
+    replied_msg_id = message.reply_to_message.message_id
+    ticket = db_get(f"/support_tickets/{replied_msg_id}")
+    if not isinstance(ticket, dict) or not ticket.get("user_id"):
+        return
+
+    target_user_id = int(ticket["user_id"])
+    reply_body = message.text or message.caption or ""
+    if not reply_body.strip():
+        return
+
+    student_notice = f"💬 Support Reply:\n\n{reply_body}"
+    try:
+        await context.bot.send_message(chat_id=target_user_id, text=student_notice)
+        await message.reply_text("✅ Reply delivered to the student.")
+    except Exception as e:
+        print(f"[Support Reply Delivery Error] {e}")
+        await message.reply_text("⚠️ Could not deliver reply to the student (they may have blocked the bot).")
+
+
+# ==========================================
+# 9. CALLBACK ROUTER & TEXT INPUT HANDLER
 # ==========================================
 async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1013,7 +1185,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await open_unit_selection(update, context)
 
     elif data == "back_to_units":
-        context.user_data.pop("waiting_for_custom_count", None)
+        clear_input_states(context)
         if update.effective_chat:
             await cleanup_prompt_message(context, update.effective_chat.id)
         await open_unit_selection(update, context)
@@ -1031,6 +1203,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await open_question_count_selection(update, context, unit_key)
 
     elif data == "qcount_custom":
+        clear_input_states(context)
         context.user_data["waiting_for_custom_count"] = True
         total_available = context.user_data.get("available_total", 0)
         keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="back_to_qcount")]]
@@ -1105,14 +1278,29 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         grade, sec_code, sub_code = parts[3], parts[4], parts[5]
         await prompt_4digit_code_input(update, context, grade, sec_code, mode="each", subject_code=sub_code)
 
-    # --- Upcoming Stages ---
-    elif data in ("menu_support", "menu_about"):
-        keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="main_menu")]]
-        await edit_or_send(update, "⏳ This section will be built in the next step.", InlineKeyboardMarkup(keyboard))
+    # --- About Us & Feedback ---
+    elif data == "menu_about":
+        await open_about_us(update, context)
+
+    elif data == "about_feedback":
+        await prompt_feedback_input(update, context)
+
+    # --- Support ---
+    elif data == "menu_support":
+        await open_support_menu(update, context)
+
+    elif data == "support_ask":
+        await prompt_support_input(update, context)
 
 
 async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
+        return
+
+    # If this message is an admin reply inside ADMIN_CHAT_ID, route it back to the student
+    if ADMIN_CHAT_ID and str(update.message.chat_id) == str(ADMIN_CHAT_ID):
+        if update.message.reply_to_message:
+            await handle_admin_group_reply(update, context)
         return
 
     chat_id = update.effective_chat.id if update.effective_chat else None
@@ -1163,9 +1351,25 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         await lookup_and_show_student_result(update, context, raw_text)
         return
 
+    # 3) Feedback input from About Us
+    if context.user_data.get("waiting_for_feedback"):
+        context.user_data.pop("waiting_for_feedback", None)
+        if chat_id:
+            await cleanup_prompt_message(context, chat_id)
+        await forward_feedback_to_admin_chat(update, context, raw_text)
+        return
+
+    # 4) Support question/issue input from Support
+    if context.user_data.get("waiting_for_support"):
+        context.user_data.pop("waiting_for_support", None)
+        if chat_id:
+            await cleanup_prompt_message(context, chat_id)
+        await forward_support_to_admin_chat(update, context, raw_text)
+        return
+
 
 # ==========================================
-# 9. MAIN ENTRY POINT
+# 10. MAIN ENTRY POINT
 # ==========================================
 def main():
     seed_initial_questions_if_empty()
@@ -1181,7 +1385,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_messages))
     app.add_handler(CallbackQueryHandler(handle_callbacks))
 
-    print("FAF Quiz Bot (Quiz + Result Modules) is running...")
+    print("FAF Quiz Bot (Quiz + Result + About Us + Support) is running...")
     app.run_polling()
 
 
