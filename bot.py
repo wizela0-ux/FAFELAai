@@ -1,3 +1,4 @@
+from datetime import datetime
 import os
 import threading
 import requests
@@ -29,14 +30,12 @@ def run_web_server():
 
 
 # ==========================================
-# 2. FIREBASE REALTIME DATABASE CONFIG & SEED
+# 2. FIREBASE REALTIME DATABASE CONFIG & HELPERS
 # ==========================================
 FIREBASE_DB_URL = os.environ.get(
     "FIREBASE_DB_URL", "https://faf-quiz-default-rtdb.firebaseio.com"
 ).rstrip("/")
 
-# Initial structured data for Grade 11 Maths Unit 1 (Sequences & Series)
-# Can be seeded to Firebase RTDB and later edited/expanded via Admin Dashboard
 INITIAL_UNIT_1_DATA = {
     "title": "Unit 1: Sequences & Series",
     "questions": {
@@ -84,54 +83,99 @@ INITIAL_UNIT_1_DATA = {
 }
 
 
-def seed_initial_questions_if_empty():
-    """Seeds Grade 11 common math unit_1 into Firebase RTDB if not already present."""
-    path = "/quiz_bank/grade_11/common/math/units/unit_1.json"
-    url = f"{FIREBASE_DB_URL}{path}"
+def db_get(path: str):
+    """Safely fetches JSON data from Firebase RTDB."""
+    clean_path = path if path.startswith("/") else f"/{path}"
+    if not clean_path.endswith(".json"):
+        clean_path = f"{clean_path}.json"
+    url = f"{FIREBASE_DB_URL}{clean_path}"
     try:
         res = requests.get(url, timeout=8)
-        if res.status_code == 200 and not res.json():
-            requests.put(url, json=INITIAL_UNIT_1_DATA, timeout=8)
+        if res.status_code == 200:
+            return res.json()
     except Exception as e:
-        print(f"[Firebase Seed Warning] {e}")
+        print(f"[Firebase GET Error] {clean_path}: {e}")
+    return None
+
+
+def db_post(path: str, payload: dict):
+    """Appends a record under path using Firebase RTDB POST."""
+    clean_path = path if path.startswith("/") else f"/{path}"
+    if not clean_path.endswith(".json"):
+        clean_path = f"{clean_path}.json"
+    url = f"{FIREBASE_DB_URL}{clean_path}"
+    try:
+        res = requests.post(url, json=payload, timeout=8)
+        return res.status_code in (200, 201)
+    except Exception as e:
+        print(f"[Firebase POST Error] {clean_path}: {e}")
+        return False
+
+
+def db_put(path: str, payload):
+    """Writes data to a specific Firebase RTDB path."""
+    clean_path = path if path.startswith("/") else f"/{path}"
+    if not clean_path.endswith(".json"):
+        clean_path = f"{clean_path}.json"
+    url = f"{FIREBASE_DB_URL}{clean_path}"
+    try:
+        res = requests.put(url, json=payload, timeout=8)
+        return res.status_code in (200, 201)
+    except Exception as e:
+        print(f"[Firebase PUT Error] {clean_path}: {e}")
+        return False
+
+
+def seed_initial_questions_if_empty():
+    """Seeds Grade 11 common math unit_1 into Firebase RTDB if not already present."""
+    path = "/quiz_bank/grade_11/common/math/units/unit_1"
+    existing = db_get(path)
+    if not existing:
+        db_put(path, INITIAL_UNIT_1_DATA)
 
 
 def fetch_unit_questions(grade: str, stream: str | None, subject_code: str, unit_key: str) -> list[dict]:
     """Fetches ordered questions for a given grade, stream/common, subject, and unit from Firebase RTDB."""
     if grade in ("11", "12") and subject_code in ("math", "eng"):
-        path = f"/quiz_bank/grade_{grade}/common/{subject_code}/units/{unit_key}/questions.json"
+        path = f"/quiz_bank/grade_{grade}/common/{subject_code}/units/{unit_key}/questions"
     elif grade in ("11", "12") and stream:
-        path = f"/quiz_bank/grade_{grade}/{stream}/{subject_code}/units/{unit_key}/questions.json"
+        path = f"/quiz_bank/grade_{grade}/{stream}/{subject_code}/units/{unit_key}/questions"
     else:
-        path = f"/quiz_bank/grade_{grade}/{subject_code}/units/{unit_key}/questions.json"
+        path = f"/quiz_bank/grade_{grade}/{subject_code}/units/{unit_key}/questions"
 
-    url = f"{FIREBASE_DB_URL}{path}"
-    try:
-        res = requests.get(url, timeout=8)
-        if res.status_code == 200:
-            data = res.json()
-            if isinstance(data, dict):
-                # Sort keys like q1, q2, ..., q10 naturally
-                def sort_key(k: str):
-                    num_part = "".join(ch for ch in k if ch.isdigit())
-                    return (int(num_part) if num_part else 999999, k)
+    data = db_get(path)
+    if isinstance(data, dict):
+        def sort_key(k: str):
+            num_part = "".join(ch for ch in k if ch.isdigit())
+            return (int(num_part) if num_part else 999999, k)
 
-                ordered_items = [data[k] for k in sorted(data.keys(), key=sort_key) if isinstance(data[k], dict)]
-                return ordered_items
-            elif isinstance(data, list):
-                return [item for item in data if isinstance(item, dict)]
-    except Exception as e:
-        print(f"[Firebase Fetch Error] {e}")
+        return [data[k] for k in sorted(data.keys(), key=sort_key) if isinstance(data[k], dict)]
+    elif isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
 
-    # Fallback only if Firebase has grade_11 common math unit_1 and network/auth isn't ready yet
     if grade == "11" and subject_code == "math" and unit_key == "unit_1":
         q_map = INITIAL_UNIT_1_DATA["questions"]
         return [q_map[k] for k in sorted(q_map.keys(), key=lambda x: int(x[1:]))]
     return []
 
 
+def save_user_quiz_attempt(user_id: int, attempt_record: dict):
+    """Saves a completed quiz attempt under the user's history in Firebase RTDB."""
+    db_post(f"/user_results/{user_id}/attempts", attempt_record)
+
+
+def fetch_user_quiz_attempts(user_id: int) -> list[tuple[str, dict]]:
+    """Fetches user's saved quiz attempts sorted newest first."""
+    raw = db_get(f"/user_results/{user_id}/attempts")
+    if not isinstance(raw, dict):
+        return []
+    items = [(k, v) for k, v in raw.items() if isinstance(v, dict)]
+    items.sort(key=lambda pair: pair[1].get("timestamp", ""), reverse=True)
+    return items
+
+
 # ==========================================
-# 3. UI TEXTS (ENGLISH ONLY)
+# 3. UI TEXTS & SUBJECT CATALOGS (ENGLISH ONLY)
 # ==========================================
 TEXTS = {
     "welcome": "Welcome, {}! Welcome to FAF Quiz.",
@@ -164,7 +208,25 @@ TEXTS = {
     "btn_cancel": "❌ Cancel Quiz",
     "resume_quiz": "🔄 You have an unfinished quiz! Would you like to resume?",
     "btn_resume": "▶️ Resume",
-    "btn_restart_quiz": "🔄 Start New",
+    # Result section texts
+    "result_menu_prompt": "📊 Result Section\n\nChoose what you want to view:",
+    "btn_quiz_history": "🕒 Quiz History",
+    "btn_grade_result": "🏫 Grade Result",
+    "no_quiz_history": "📭 You have no saved quiz history yet.",
+    "grade_result_prompt": "🏫 Grade Result\n\nSelect a ranking view or a grade:",
+    "btn_top_in_all": "🏆 Top in All",
+    "top_all_not_ready": "⏳ Top in All is not released yet because all grades, sections, and subjects have not been finalized/closed yet.",
+    "top_grade_not_ready": "⏳ Top in Grade {} is not released yet because all sections and results for this grade are not completed yet.",
+    "top_section_not_ready": "⏳ Top in Section {} is not released yet because results for this section are not completed yet.",
+    "section_not_released": "⏳ Results for Section {} have not been released yet.",
+    "select_section": "🏫 Grade {} — Select a section or view Top in Grade:",
+    "btn_top_in_grade": "🏆 Top in Grade {}",
+    "btn_top_in_class": "🏆 Top in Class ({})",
+    "btn_each_subject": "📘 Each Subject",
+    "btn_all_subjects": "📚 All",
+    "enter_4digit_code": "🔑 Please enter your 4-digit student code to view your result:",
+    "invalid_4digit_code": "⚠️ Invalid code format. Please enter a 4-digit code (e.g., 1234):",
+    "code_not_found": "⚠️ No student record found for code {} in this selection.",
 }
 
 GRADE_9_10_SUBJECTS = [
@@ -204,6 +266,8 @@ SOCIAL_SUBJECTS = [
     ("Citizenship", "cit"),
 ]
 
+SUBJECT_NAME_MAP = {code: name for name, code in (GRADE_9_10_SUBJECTS + NATURAL_SUBJECTS + SOCIAL_SUBJECTS)}
+
 
 # ==========================================
 # 4. HELPER FUNCTIONS (PLAIN SAFE TEXT + CLEAN CHAT)
@@ -241,6 +305,20 @@ async def edit_or_send(update: Update, text: str, reply_markup=None):
         await update.message.reply_text(text=text, reply_markup=reply_markup)
 
 
+async def send_long_text(update: Update, full_text: str, reply_markup=None):
+    """Splits long text safely to stay within Telegram's 4096-character limit."""
+    chunks = [full_text[i : i + 3900] for i in range(0, len(full_text), 3900)] or [full_text]
+    if len(chunks) == 1:
+        await edit_or_send(update, chunks[0], reply_markup)
+    else:
+        for part in chunks[:-1]:
+            if update.callback_query and update.callback_query.message:
+                await update.callback_query.message.reply_text(part)
+            elif update.message:
+                await update.message.reply_text(part)
+        await edit_or_send(update, chunks[-1], reply_markup)
+
+
 def build_question_count_keyboard(total_available: int) -> list[list[InlineKeyboardButton]]:
     keyboard: list[list[InlineKeyboardButton]] = []
     presets: list[int] = []
@@ -263,6 +341,80 @@ def build_question_count_keyboard(total_available: int) -> list[list[InlineKeybo
     return keyboard
 
 
+def format_top_ranking_text(title: str, entries) -> str:
+    """Formats Top 1 to 10 ranking entries showing average, Maths, and English scores."""
+    if not isinstance(entries, list) or not entries:
+        return f"{title}\n\nNo ranking data available yet."
+
+    sorted_entries = sorted(
+        [e for e in entries if isinstance(e, dict)],
+        key=lambda x: float(x.get("average", 0)),
+        reverse=True,
+    )[:10]
+
+    lines = [title, ""]
+    for rank, item in enumerate(sorted_entries, start=1):
+        name = item.get("name", "Student")
+        sec = item.get("section", "")
+        sec_tag = f" ({sec})" if sec else ""
+        avg = item.get("average", "N/A")
+        math_score = item.get("math", "N/A")
+        eng_score = item.get("eng", "N/A")
+        lines.append(
+            f"{rank}. {name}{sec_tag}\n"
+            f"   Avg: {avg} | Maths: {math_score}/100 | English: {eng_score}/100"
+        )
+    return "\n".join(lines)
+
+
+def build_review_text_from_record(record: dict) -> str:
+    """Builds review text from a stored quiz attempt record."""
+    q_count = record.get("total", 0)
+    correct_count = record.get("score", 0)
+    percent = record.get("percentage", 0)
+    subject_label = record.get("subject_label", "Subject")
+    unit_label = record.get("unit_label", "Unit")
+    date_str = record.get("date", "")
+    feedback = TEXTS["good_job"] if percent >= 75 else TEXTS["keep_trying"]
+
+    header = (
+        f"📘 {subject_label} — {unit_label}\n"
+        f"🗓 {date_str}\n\n"
+        + TEXTS["quiz_finished"].format(correct_count, q_count, percent, feedback)
+        + "\n"
+        + TEXTS["review_title"]
+    )
+
+    items = record.get("review_items", [])
+    if not isinstance(items, list) or not items:
+        return header + "\nDetailed question review not saved for this entry."
+
+    lines = [header]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        q_txt = item.get("question", "")
+        user_opt_txt = item.get("your_choice", "No answer")
+        correct_opt_txt = item.get("correct_answer", "N/A")
+        exp_txt = item.get("explanation", "")
+        is_correct = bool(item.get("is_correct", False))
+
+        if is_correct:
+            lines.append(
+                f"\n{TEXTS['correct_label']} {q_txt}\n"
+                f"{TEXTS['your_choice']}: {user_opt_txt}\n"
+                f"💡 {exp_txt}"
+            )
+        else:
+            lines.append(
+                f"\n{TEXTS['wrong_label']} {q_txt}\n"
+                f"{TEXTS['your_choice']}: {user_opt_txt}\n"
+                f"{TEXTS['correct_answer']}: {correct_opt_txt}\n"
+                f"💡 {exp_txt}"
+            )
+    return "\n".join(lines)
+
+
 # ==========================================
 # 5. COMMANDS & MAIN MENU
 # ==========================================
@@ -272,6 +424,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("waiting_for_custom_count", None)
+    context.user_data.pop("waiting_for_student_code", None)
+    if update.effective_chat:
+        await cleanup_prompt_message(context, update.effective_chat.id)
+
     user_name = update.effective_user.first_name if update.effective_user else "Student"
     keyboard = [
         [InlineKeyboardButton(TEXTS["btn_quiz"], callback_data="menu_quiz")],
@@ -288,6 +445,9 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await edit_or_send(update, msg, InlineKeyboardMarkup(keyboard))
 
 
+# ==========================================
+# 6. QUIZ FLOW (PRESERVED & CLEAN)
+# ==========================================
 async def open_grade_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("waiting_for_custom_count", None)
     if update.effective_chat:
@@ -339,8 +499,6 @@ async def open_unit_selection(update: Update, context: ContextTypes.DEFAULT_TYPE
     sub_code = context.user_data.get("selected_sub")
 
     back_cb = f"stream_{stream}" if grade in ("11", "12") else "menu_quiz"
-
-    # Check Unit 1 from Firebase RTDB / structured store
     unit_1_questions = fetch_unit_questions(grade, stream, sub_code, "unit_1")
 
     keyboard: list[list[InlineKeyboardButton]] = []
@@ -373,9 +531,6 @@ async def open_question_count_selection(update: Update, context: ContextTypes.DE
     await edit_or_send(update, msg, InlineKeyboardMarkup(keyboard))
 
 
-# ==========================================
-# 6. QUIZ START, NAVIGATION & SUMMARY
-# ==========================================
 async def start_quiz_session(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -443,6 +598,7 @@ async def render_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     correct_count = 0
     review_lines = [TEXTS["review_title"]]
+    review_items = []
 
     for idx in range(q_count):
         q_data = questions[idx]
@@ -454,8 +610,17 @@ async def render_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         correct_opt_txt = options[correct_idx] if 0 <= correct_idx < len(options) else "N/A"
         user_opt_txt = options[user_idx] if isinstance(user_idx, int) and 0 <= user_idx < len(options) else "No answer"
+        is_correct = user_idx == correct_idx
 
-        if user_idx == correct_idx:
+        review_items.append({
+            "question": q_txt,
+            "your_choice": user_opt_txt,
+            "correct_answer": correct_opt_txt,
+            "explanation": exp_txt,
+            "is_correct": is_correct,
+        })
+
+        if is_correct:
             correct_count += 1
             review_lines.append(
                 f"\n{TEXTS['correct_label']} {q_txt}\n"
@@ -474,29 +639,326 @@ async def render_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     feedback = TEXTS["good_job"] if percent >= 75 else TEXTS["keep_trying"]
     header = TEXTS["quiz_finished"].format(correct_count, q_count, percent, feedback)
 
+    # Auto-save to Firebase user history
+    user = update.effective_user
+    if user and q_count > 0:
+        sub_code = context.user_data.get("selected_sub", "math")
+        unit_key = context.user_data.get("selected_unit", "unit_1")
+        now_dt = datetime.utcnow()
+        attempt_record = {
+            "timestamp": now_dt.isoformat(),
+            "date": now_dt.strftime("%Y-%m-%d %H:%M UTC"),
+            "grade": context.user_data.get("selected_grade", ""),
+            "stream": context.user_data.get("selected_stream", ""),
+            "subject": sub_code,
+            "subject_label": SUBJECT_NAME_MAP.get(sub_code, sub_code.upper()),
+            "unit": unit_key,
+            "unit_label": "Unit 1: Sequences & Series" if unit_key == "unit_1" else unit_key,
+            "score": correct_count,
+            "total": q_count,
+            "percentage": percent,
+            "review_items": review_items,
+        }
+        save_user_quiz_attempt(user.id, attempt_record)
+
     full_text = f"{header}\n" + "\n".join(review_lines)
-
-    # Split safely if exceeding Telegram's 4096-character limit
-    chunks = [full_text[i : i + 3900] for i in range(0, len(full_text), 3900)] or [full_text]
-
     keyboard = [
         [InlineKeyboardButton(TEXTS["btn_try_again"], callback_data="back_to_qcount")],
         [InlineKeyboardButton(TEXTS["btn_main_menu"], callback_data="main_menu")],
     ]
-
-    if len(chunks) == 1:
-        await edit_or_send(update, chunks[0], InlineKeyboardMarkup(keyboard))
-    else:
-        for part in chunks[:-1]:
-            if update.callback_query and update.callback_query.message:
-                await update.callback_query.message.reply_text(part)
-            elif update.message:
-                await update.message.reply_text(part)
-        await edit_or_send(update, chunks[-1], InlineKeyboardMarkup(keyboard))
+    await send_long_text(update, full_text, InlineKeyboardMarkup(keyboard))
 
 
 # ==========================================
-# 7. CALLBACK ROUTER & CUSTOM TEXT INPUT
+# 7. RESULT FLOW (QUIZ HISTORY & GRADE RESULT)
+# ==========================================
+async def open_result_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("waiting_for_student_code", None)
+    if update.effective_chat:
+        await cleanup_prompt_message(context, update.effective_chat.id)
+
+    keyboard = [
+        [InlineKeyboardButton(TEXTS["btn_quiz_history"], callback_data="res_history")],
+        [InlineKeyboardButton(TEXTS["btn_grade_result"], callback_data="res_grade_menu")],
+        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="main_menu")],
+    ]
+    await edit_or_send(update, TEXTS["result_menu_prompt"], InlineKeyboardMarkup(keyboard))
+
+
+async def open_quiz_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user:
+        return
+
+    attempts = fetch_user_quiz_attempts(user.id)
+    context.user_data["cached_attempts"] = attempts
+
+    if not attempts:
+        keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_result")]]
+        await edit_or_send(update, TEXTS["no_quiz_history"], InlineKeyboardMarkup(keyboard))
+        return
+
+    total_quizzes = len(attempts)
+    avg_pct = round(sum(int(rec.get("percentage", 0)) for _, rec in attempts) / total_quizzes, 1)
+    best_pct = max(int(rec.get("percentage", 0)) for _, rec in attempts)
+
+    lines = [
+        "🕒 Quiz History",
+        f"Total Quizzes: {total_quizzes} | Average: {avg_pct}% | Best: {best_pct}%",
+        "\nTap an attempt below to view full review:",
+    ]
+
+    keyboard: list[list[InlineKeyboardButton]] = []
+    for idx, (attempt_id, rec) in enumerate(attempts[:10]):
+        subj = rec.get("subject_label", "Subject")
+        score = rec.get("score", 0)
+        total = rec.get("total", 0)
+        pct = rec.get("percentage", 0)
+        date_str = rec.get("date", "")
+        btn_label = f"{subj}: {score}/{total} ({pct}%) • {date_str}"
+        keyboard.append([InlineKeyboardButton(btn_label[:64], callback_data=f"hist_view_{idx}")])
+
+    keyboard.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_result")])
+    await edit_or_send(update, "\n".join(lines), InlineKeyboardMarkup(keyboard))
+
+
+async def open_history_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, idx: int):
+    attempts = context.user_data.get("cached_attempts")
+    if not attempts and update.effective_user:
+        attempts = fetch_user_quiz_attempts(update.effective_user.id)
+
+    if not attempts or idx < 0 or idx >= len(attempts):
+        await open_quiz_history(update, context)
+        return
+
+    _, rec = attempts[idx]
+    review_text = build_review_text_from_record(rec)
+    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="res_history")]]
+    await send_long_text(update, review_text, InlineKeyboardMarkup(keyboard))
+
+
+async def open_grade_result_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("waiting_for_student_code", None)
+    if update.effective_chat:
+        await cleanup_prompt_message(context, update.effective_chat.id)
+
+    keyboard = [
+        [InlineKeyboardButton(TEXTS["btn_top_in_all"], callback_data="res_top_all")],
+        [
+            InlineKeyboardButton("Grade 9", callback_data="res_grade_9"),
+            InlineKeyboardButton("Grade 10", callback_data="res_grade_10"),
+        ],
+        [
+            InlineKeyboardButton("Grade 11", callback_data="res_grade_11"),
+            InlineKeyboardButton("Grade 12", callback_data="res_grade_12"),
+        ],
+        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_result")],
+    ]
+    await edit_or_send(update, TEXTS["grade_result_prompt"], InlineKeyboardMarkup(keyboard))
+
+
+async def open_top_in_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Top in All is only released once all grades, sections, and subjects are closed/completed."""
+    meta = db_get("/school_results/meta") or {}
+    all_closed = bool(meta.get("all_closed", False))
+
+    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="res_grade_menu")]]
+    if not all_closed:
+        await edit_or_send(update, TEXTS["top_all_not_ready"], InlineKeyboardMarkup(keyboard))
+        return
+
+    top_all_list = db_get("/school_results/top_lists/all")
+    text = format_top_ranking_text("🏆 Top 1–10 in All (Overall)", top_all_list)
+    await edit_or_send(update, text, InlineKeyboardMarkup(keyboard))
+
+
+async def open_grade_sections_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str):
+    context.user_data["res_selected_grade"] = grade
+    context.user_data.pop("waiting_for_student_code", None)
+    if update.effective_chat:
+        await cleanup_prompt_message(context, update.effective_chat.id)
+
+    sections_data = db_get(f"/school_results/sections/grade_{grade}") or {}
+    section_keys = sorted(sections_data.keys()) if isinstance(sections_data, dict) else []
+
+    keyboard: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(TEXTS["btn_top_in_grade"].format(grade), callback_data=f"res_top_grade_{grade}")]
+    ]
+
+    if section_keys:
+        row: list[InlineKeyboardButton] = []
+        for sec_code in section_keys:
+            row.append(InlineKeyboardButton(f"Section {sec_code}", callback_data=f"res_sec_{grade}_{sec_code}"))
+            if len(row) == 2:
+                keyboard.append(row)
+                row = []
+        if row:
+            keyboard.append(row)
+
+    keyboard.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data="res_grade_menu")])
+    await edit_or_send(update, TEXTS["select_section"].format(grade), InlineKeyboardMarkup(keyboard))
+
+
+async def open_top_in_grade(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str):
+    """Top in Grade is released only when all sections/results for that grade are closed."""
+    meta = db_get("/school_results/meta") or {}
+    grades_closed = meta.get("grades_closed") or {}
+    is_closed = bool(grades_closed.get(str(grade), False))
+
+    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"res_grade_{grade}")]]
+    if not is_closed:
+        await edit_or_send(update, TEXTS["top_grade_not_ready"].format(grade), InlineKeyboardMarkup(keyboard))
+        return
+
+    top_grade_list = db_get(f"/school_results/top_lists/by_grade/grade_{grade}")
+    text = format_top_ranking_text(f"🏆 Top 1–10 in Grade {grade}", top_grade_list)
+    await edit_or_send(update, text, InlineKeyboardMarkup(keyboard))
+
+
+async def open_section_options(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str, sec_code: str):
+    context.user_data["res_selected_grade"] = grade
+    context.user_data["res_selected_section"] = sec_code
+    context.user_data.pop("waiting_for_student_code", None)
+
+    sec_data = db_get(f"/school_results/sections/grade_{grade}/{sec_code}")
+    if not isinstance(sec_data, dict) or not sec_data.get("released", False):
+        keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"res_grade_{grade}")]]
+        await edit_or_send(update, TEXTS["section_not_released"].format(sec_code), InlineKeyboardMarkup(keyboard))
+        return
+
+    keyboard = [
+        [InlineKeyboardButton(TEXTS["btn_top_in_class"].format(sec_code), callback_data=f"res_top_sec_{grade}_{sec_code}")],
+        [
+            InlineKeyboardButton(TEXTS["btn_each_subject"], callback_data=f"res_mode_each_{grade}_{sec_code}"),
+            InlineKeyboardButton(TEXTS["btn_all_subjects"], callback_data=f"res_mode_all_{grade}_{sec_code}"),
+        ],
+        [InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"res_grade_{grade}")],
+    ]
+    await edit_or_send(update, f"📌 Grade {grade} — Section {sec_code}", InlineKeyboardMarkup(keyboard))
+
+
+async def open_top_in_section(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str, sec_code: str):
+    """Top in Section/Class is released only when the section's results are marked closed/completed."""
+    sec_data = db_get(f"/school_results/sections/grade_{grade}/{sec_code}") or {}
+    is_closed = bool(sec_data.get("closed", False))
+
+    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"res_sec_{grade}_{sec_code}")]]
+    if not is_closed:
+        await edit_or_send(update, TEXTS["top_section_not_ready"].format(sec_code), InlineKeyboardMarkup(keyboard))
+        return
+
+    top_sec_list = db_get(f"/school_results/top_lists/by_section/{sec_code}")
+    text = format_top_ranking_text(f"🏆 Top 1–10 in Class ({sec_code})", top_sec_list)
+    await edit_or_send(update, text, InlineKeyboardMarkup(keyboard))
+
+
+async def open_subject_picker_for_code(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str, sec_code: str):
+    sec_data = db_get(f"/school_results/sections/grade_{grade}/{sec_code}") or {}
+    subjects_map = sec_data.get("subjects") or {}
+    avail_codes = list(subjects_map.keys()) if isinstance(subjects_map, dict) else []
+
+    if not avail_codes:
+        avail_codes = [code for _, code in GRADE_9_10_SUBJECTS]
+
+    keyboard: list[list[InlineKeyboardButton]] = []
+    for code in avail_codes:
+        label = SUBJECT_NAME_MAP.get(code, code.upper())
+        keyboard.append([InlineKeyboardButton(label, callback_data=f"res_pick_sub_{grade}_{sec_code}_{code}")])
+
+    keyboard.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"res_sec_{grade}_{sec_code}")])
+    await edit_or_send(update, f"📘 Section {sec_code} — Select a subject:", InlineKeyboardMarkup(keyboard))
+
+
+async def prompt_4digit_code_input(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    grade: str,
+    sec_code: str,
+    mode: str,
+    subject_code: str | None = None,
+):
+    context.user_data["waiting_for_student_code"] = {
+        "grade": grade,
+        "section": sec_code,
+        "mode": mode,
+        "subject": subject_code,
+    }
+    back_cb = f"res_mode_each_{grade}_{sec_code}" if mode == "each" else f"res_sec_{grade}_{sec_code}"
+    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)]]
+    await edit_or_send(update, TEXTS["enter_4digit_code"], InlineKeyboardMarkup(keyboard))
+
+
+async def lookup_and_show_student_result(update: Update, context: ContextTypes.DEFAULT_TYPE, code_str: str):
+    ctx_info = context.user_data.get("waiting_for_student_code") or {}
+    grade = ctx_info.get("grade")
+    sec_code = ctx_info.get("section")
+    mode = ctx_info.get("mode", "all")
+    subject_code = ctx_info.get("subject")
+
+    sec_data = db_get(f"/school_results/sections/grade_{grade}/{sec_code}") or {}
+    students_map = sec_data.get("students") or {}
+    student = students_map.get(code_str) if isinstance(students_map, dict) else None
+
+    back_cb = f"res_sec_{grade}_{sec_code}"
+    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)]]
+
+    if not isinstance(student, dict):
+        await edit_or_send(update, TEXTS["code_not_found"].format(code_str), InlineKeyboardMarkup(keyboard))
+        return
+
+    context.user_data.pop("waiting_for_student_code", None)
+    student_name = student.get("name", "Student")
+
+    if mode == "each" and subject_code:
+        subj_name = SUBJECT_NAME_MAP.get(subject_code, subject_code.upper())
+        subj_records = (student.get("subjects") or {}).get(subject_code)
+        lines = [
+            f"👤 Student: {student_name} (Code: {code_str})",
+            f"🏫 Grade {grade} • Section {sec_code} • {subj_name}",
+            "",
+        ]
+        if isinstance(subj_records, list) and subj_records:
+            for idx, entry in enumerate(subj_records, start=1):
+                if isinstance(entry, dict):
+                    exam_title = entry.get("exam", f"Assessment {idx}")
+                    score_val = entry.get("score", "N/A")
+                    lines.append(f"{idx}. {exam_title}: {score_val}")
+                else:
+                    lines.append(f"{idx}. Score: {entry}")
+        elif subj_records is not None:
+            lines.append(f"Score: {subj_records}")
+        else:
+            lines.append("No exam entries recorded for this subject yet.")
+
+        await edit_or_send(update, "\n".join(lines), InlineKeyboardMarkup(keyboard))
+    else:
+        avg_val = student.get("average", "N/A")
+        math_val = student.get("math", "N/A")
+        eng_val = student.get("eng", "N/A")
+        lines = [
+            f"👤 Student: {student_name} (Code: {code_str})",
+            f"🏫 Grade {grade} • Section {sec_code} — Overall Summary",
+            "",
+            f"📊 Overall Average: {avg_val}",
+            f"📐 Maths: {math_val}",
+            f"📖 English: {eng_val}",
+        ]
+        all_subj_scores = student.get("subjects")
+        if isinstance(all_subj_scores, dict) and all_subj_scores:
+            lines.append("\nSubject Breakdown:")
+            for s_code, s_val in all_subj_scores.items():
+                s_label = SUBJECT_NAME_MAP.get(s_code, s_code.upper())
+                if isinstance(s_val, list):
+                    latest = s_val[-1].get("score", s_val[-1]) if s_val and isinstance(s_val[-1], dict) else (s_val[-1] if s_val else "N/A")
+                    lines.append(f"• {s_label}: {latest}")
+                else:
+                    lines.append(f"• {s_label}: {s_val}")
+
+        await edit_or_send(update, "\n".join(lines), InlineKeyboardMarkup(keyboard))
+
+
+# ==========================================
+# 8. CALLBACK ROUTER & TEXT INPUT HANDLER
 # ==========================================
 async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -504,6 +966,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     data = query.data
 
+    # --- Main Menu & Quiz Controls ---
     if data == "main_menu":
         if context.user_data.get("quiz_in_progress"):
             keyboard = [
@@ -526,6 +989,7 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "resume_quiz":
         await render_question(update, context)
 
+    # --- Quiz Flow ---
     elif data == "menu_quiz":
         await open_grade_selection(update, context)
 
@@ -591,8 +1055,58 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["quiz_index"] = target_idx
         await render_question(update, context)
 
-    elif data in ("menu_result", "menu_support", "menu_about"):
-        # Placeholders to be designed in the next stages
+    # --- Result Flow ---
+    elif data == "menu_result":
+        await open_result_menu(update, context)
+
+    elif data == "res_history":
+        await open_quiz_history(update, context)
+
+    elif data.startswith("hist_view_"):
+        idx = int(data.split("_")[2])
+        await open_history_detail(update, context, idx)
+
+    elif data == "res_grade_menu":
+        await open_grade_result_menu(update, context)
+
+    elif data == "res_top_all":
+        await open_top_in_all(update, context)
+
+    elif data.startswith("res_grade_"):
+        grade = data.split("_")[2]
+        await open_grade_sections_menu(update, context, grade)
+
+    elif data.startswith("res_top_grade_"):
+        grade = data.split("_")[3]
+        await open_top_in_grade(update, context, grade)
+
+    elif data.startswith("res_sec_"):
+        parts = data.split("_")
+        grade, sec_code = parts[2], parts[3]
+        await open_section_options(update, context, grade, sec_code)
+
+    elif data.startswith("res_top_sec_"):
+        parts = data.split("_")
+        grade, sec_code = parts[3], parts[4]
+        await open_top_in_section(update, context, grade, sec_code)
+
+    elif data.startswith("res_mode_each_"):
+        parts = data.split("_")
+        grade, sec_code = parts[3], parts[4]
+        await open_subject_picker_for_code(update, context, grade, sec_code)
+
+    elif data.startswith("res_mode_all_"):
+        parts = data.split("_")
+        grade, sec_code = parts[3], parts[4]
+        await prompt_4digit_code_input(update, context, grade, sec_code, mode="all")
+
+    elif data.startswith("res_pick_sub_"):
+        parts = data.split("_")
+        grade, sec_code, sub_code = parts[3], parts[4], parts[5]
+        await prompt_4digit_code_input(update, context, grade, sec_code, mode="each", subject_code=sub_code)
+
+    # --- Upcoming Stages ---
+    elif data in ("menu_support", "menu_about"):
         keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="main_menu")]]
         await edit_or_send(update, "⏳ This section will be built in the next step.", InlineKeyboardMarkup(keyboard))
 
@@ -605,32 +1119,53 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
     raw_text = update.message.text.strip()
     await delete_user_message(update)
 
-    if not context.user_data.get("waiting_for_custom_count"):
+    # 1) Custom question count input in Quiz
+    if context.user_data.get("waiting_for_custom_count"):
+        total_available = context.user_data.get("available_total", 0)
+        if not raw_text.isdigit() or int(raw_text) <= 0:
+            if chat_id:
+                await cleanup_prompt_message(context, chat_id)
+            keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="back_to_qcount")]]
+            sent = await update.message.reply_text(
+                TEXTS["invalid_number"].format(total_available),
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
+            context.user_data["prompt_msg_id"] = sent.message_id
+            return
+
+        requested = int(raw_text)
+        if requested > total_available:
+            notice = TEXTS["exceed_max_capped"].format(total_available, total_available)
+            await start_quiz_session(update, context, total_available, prefix_notice=notice)
+        else:
+            await start_quiz_session(update, context, requested)
         return
 
-    total_available = context.user_data.get("available_total", 0)
+    # 2) 4-digit student code input in Result
+    if context.user_data.get("waiting_for_student_code"):
+        ctx_info = context.user_data.get("waiting_for_student_code") or {}
+        grade = ctx_info.get("grade")
+        sec_code = ctx_info.get("section")
+        mode = ctx_info.get("mode", "all")
 
-    if not raw_text.isdigit() or int(raw_text) <= 0:
-        if chat_id:
-            await cleanup_prompt_message(context, chat_id)
-        keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="back_to_qcount")]]
-        sent = await update.message.reply_text(
-            TEXTS["invalid_number"].format(total_available),
-            reply_markup=InlineKeyboardMarkup(keyboard),
-        )
-        context.user_data["prompt_msg_id"] = sent.message_id
+        if not (raw_text.isdigit() and len(raw_text) == 4):
+            if chat_id:
+                await cleanup_prompt_message(context, chat_id)
+            back_cb = f"res_mode_each_{grade}_{sec_code}" if mode == "each" else f"res_sec_{grade}_{sec_code}"
+            keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)]]
+            sent = await update.message.reply_text(
+                TEXTS["invalid_4digit_code"],
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
+            context.user_data["prompt_msg_id"] = sent.message_id
+            return
+
+        await lookup_and_show_student_result(update, context, raw_text)
         return
-
-    requested = int(raw_text)
-    if requested > total_available:
-        notice = TEXTS["exceed_max_capped"].format(total_available, total_available)
-        await start_quiz_session(update, context, total_available, prefix_notice=notice)
-    else:
-        await start_quiz_session(update, context, requested)
 
 
 # ==========================================
-# 8. MAIN ENTRY POINT
+# 9. MAIN ENTRY POINT
 # ==========================================
 def main():
     seed_initial_questions_if_empty()
@@ -646,7 +1181,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_messages))
     app.add_handler(CallbackQueryHandler(handle_callbacks))
 
-    print("FAF Quiz Bot (Quiz Module) is running...")
+    print("FAF Quiz Bot (Quiz + Result Modules) is running...")
     app.run_polling()
 
 
