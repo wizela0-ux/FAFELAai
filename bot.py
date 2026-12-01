@@ -1,4275 +1,2036 @@
-from datetime import datetime
-import csv
-import io
 import os
+import io
+import csv
+import json
 import random
-import re
-import threading
+import logging
+from datetime import datetime
+from typing import Dict, Any, List, Optional, Tuple
+
 import requests
-from flask import Flask
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardRemove,
+)
 from telegram.ext import (
-    ApplicationBuilder,
-    CallbackQueryHandler,
+    Application,
     CommandHandler,
     MessageHandler,
+    CallbackQueryHandler,
     ContextTypes,
     filters,
 )
 
-try:
-    import openpyxl
-except ImportError:
-    openpyxl = None
+# ---------------------------------------------------------
+# 1. CONFIGURATION & CONSTANTS
+# ---------------------------------------------------------
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("FAF_QUIZ_BOT")
 
-# ==========================================
-# 1. RENDER KEEP-ALIVE SERVER (Flask)
-# ==========================================
-web_app = Flask(__name__)
-
-
-@web_app.route("/")
-def health_check():
-    return "FAF Quiz Bot is running successfully!", 200
-
-
-def run_web_server():
-    port = int(os.environ.get("PORT", 8080))
-    web_app.run(host="0.0.0.0", port=port)
-
-
-# ==========================================
-# 2. CONFIG & FIREBASE REALTIME DATABASE HELPERS
-# ==========================================
-FIREBASE_DB_URL = os.environ.get(
-    "FIREBASE_DB_URL", "https://faf-quiz-default-rtdb.firebaseio.com"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
+FIREBASE_DB_URL = os.getenv(
+    "FIREBASE_DB_URL", "https://your-project-default-rtdb.firebaseio.com"
 ).rstrip("/")
+SUPER_ADMIN_ID = int(os.getenv("SUPER_ADMIN_ID", "0"))
 
-ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
-SUPER_ADMIN_ID = os.environ.get("SUPER_ADMIN_ID", "").strip()
-ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "Wizzela").lstrip("@").strip()
+GRADES = ["9", "10", "11", "12"]
+STREAM_GRADES = {"11", "12"}
+STREAMS = ["Natural Science", "Social Science"]
 
-INITIAL_UNIT_1_DATA = {
-    "title": "Unit 1: Sequences & Series",
-    "questions": {
-        "q1": {
-            "question": "1. What is the main difference between a Sequence and a Series?",
-            "options": [
-                "A) Sequence is a sum, Series is an ordered list",
-                "B) Sequence is an ordered list, Series is the sum of terms",
-                "C) Both are identical",
-                "D) None of the above",
-            ],
-            "correct": 1,
-            "explanation": "A sequence is an ordered list of numbers, whereas a series is the sum of the terms of a sequence.",
+SUBJECTS_BY_GRADE_STREAM = {
+    "9": [
+        "Mathematics",
+        "Physics",
+        "Chemistry",
+        "Biology",
+        "English",
+        "Amharic",
+        "Geography",
+        "History",
+        "ICT",
+        "Citizenship",
+    ],
+    "10": [
+        "Mathematics",
+        "Physics",
+        "Chemistry",
+        "Biology",
+        "English",
+        "Amharic",
+        "Geography",
+        "History",
+        "ICT",
+        "Citizenship",
+    ],
+    "11": {
+        "Natural Science": [
+            "Mathematics",
+            "Physics",
+            "Chemistry",
+            "Biology",
+            "English",
+            "Agriculture",
+            "ICT",
+        ],
+        "Social Science": [
+            "Mathematics",
+            "Geography",
+            "History",
+            "Economics",
+            "English",
+            "General Business",
+            "ICT",
+        ],
+    },
+    "12": {
+        "Natural Science": [
+            "Mathematics",
+            "Physics",
+            "Chemistry",
+            "Biology",
+            "English",
+            "Agriculture",
+            "ICT",
+        ],
+        "Social Science": [
+            "Mathematics",
+            "Geography",
+            "History",
+            "Economics",
+            "English",
+            "General Business",
+            "ICT",
+        ],
+    },
+}
+
+DEFAULT_QUIZ_BANK = {
+    "9": {
+        "Mathematics": {
+            "Unit 1": [
+                {
+                    "q": "What is the value of 3² + 4²?",
+                    "options": ["7", "12", "25", "49"],
+                    "ans": 2,
+                },
+                {
+                    "q": "Simplify: 5x - 2x + 7",
+                    "options": ["3x + 7", "7x + 7", "3x - 7", "10x"],
+                    "ans": 0,
+                },
+            ]
+        }
+    },
+    "10": {
+        "Mathematics": {
+            "Unit 1": [
+                {
+                    "q": "If f(x) = 2x + 3, what is f(4)?",
+                    "options": ["8", "10", "11", "14"],
+                    "ans": 2,
+                }
+            ]
+        }
+    },
+    "11": {
+        "Natural Science": {
+            "Physics": {
+                "Unit 1": [
+                    {
+                        "q": "SI unit of acceleration is:",
+                        "options": ["m/s", "m/s²", "N", "J/s"],
+                        "ans": 1,
+                    }
+                ]
+            }
         },
-        "q2": {
-            "question": "2. What symbol represents the common difference in an Arithmetic Sequence?",
-            "options": ["A) r", "B) d", "C) S_n", "D) a_n"],
-            "correct": 1,
-            "explanation": "In an Arithmetic Sequence, the common difference is represented by 'd'.",
+        "Social Science": {
+            "Economics": {
+                "Unit 1": [
+                    {
+                        "q": "Scarcity in economics means:",
+                        "options": [
+                            "Unlimited resources",
+                            "Unlimited wants vs limited resources",
+                            "Zero production",
+                            "High inflation only",
+                        ],
+                        "ans": 1,
+                    }
+                ]
+            }
         },
-        "q3": {
-            "question": "3. What is the 10th term (a_10) of the sequence 2, 4, 6, 8, ...?",
-            "options": ["A) 18", "B) 20", "C) 22", "D) 24"],
-            "correct": 1,
-            "explanation": "a_n = a_1 + (n - 1)d -> a_10 = 2 + (9)(2) = 20.",
+    },
+    "12": {
+        "Natural Science": {
+            "Biology": {
+                "Unit 1": [
+                    {
+                        "q": "Which organelle is the powerhouse of the cell?",
+                        "options": ["Ribosome", "Mitochondria", "Golgi body", "Nucleus"],
+                        "ans": 1,
+                    }
+                ]
+            }
         },
-        "q4": {
-            "question": "4. What defines a Geometric Sequence?",
-            "options": [
-                "A) Having a common difference",
-                "B) Having a common ratio 'r'",
-                "C) Having a common sum",
-                "D) None",
-            ],
-            "correct": 1,
-            "explanation": "A Geometric Sequence is formed by multiplying the previous term by a common ratio 'r'.",
-        },
-        "q5": {
-            "question": "5. What is the sum of 1 + 2 + 3 + ... + 10?",
-            "options": ["A) 45", "B) 50", "C) 55", "D) 60"],
-            "correct": 2,
-            "explanation": "S_n = n(n + 1)/2 -> S_10 = 10(11)/2 = 55.",
+        "Social Science": {
+            "History": {
+                "Unit 1": [
+                    {
+                        "q": "Which period focuses on ancient human civilizations?",
+                        "options": ["Ancient History", "Modern Era", "Digital Age", "Space Age"],
+                        "ans": 0,
+                    }
+                ]
+            }
         },
     },
 }
 
 
-def db_get(path: str):
-    """Safely fetches JSON data from Firebase RTDB."""
-    clean_path = path if path.startswith("/") else f"/{path}"
-    if not clean_path.endswith(".json"):
-        clean_path = f"{clean_path}.json"
-    url = f"{FIREBASE_DB_URL}{clean_path}"
-    try:
-        res = requests.get(url, timeout=8)
-        if res.status_code == 200:
-            return res.json()
-    except Exception as e:
-        print(f"[Firebase GET Error] {clean_path}: {e}")
+# ---------------------------------------------------------
+# 2. FIREBASE REST CLIENT
+# ---------------------------------------------------------
+class FirebaseClient:
+    def __init__(self, base_url: str):
+        self.base_url = base_url.rstrip("/")
+
+    def _url(self, path: str) -> str:
+        clean = path.strip("/")
+        return f"{self.base_url}/{clean}.json" if clean else f"{self.base_url}/.json"
+
+    def get(self, path: str) -> Any:
+        try:
+            r = requests.get(self._url(path), timeout=15)
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:
+            logger.error(f"Firebase GET error [{path}]: {e}")
+            return None
+
+    def put(self, path: str, data: Any) -> bool:
+        try:
+            r = requests.put(self._url(path), json=data, timeout=15)
+            r.raise_for_status()
+            return True
+        except Exception as e:
+            logger.error(f"Firebase PUT error [{path}]: {e}")
+            return False
+
+    def patch(self, path: str, data: Dict[str, Any]) -> bool:
+        try:
+            r = requests.patch(self._url(path), json=data, timeout=15)
+            r.raise_for_status()
+            return True
+        except Exception as e:
+            logger.error(f"Firebase PATCH error [{path}]: {e}")
+            return False
+
+    def delete(self, path: str) -> bool:
+        try:
+            r = requests.delete(self._url(path), timeout=15)
+            r.raise_for_status()
+            return True
+        except Exception as e:
+            logger.error(f"Firebase DELETE error [{path}]: {e}")
+            return False
+
+
+db = FirebaseClient(FIREBASE_DB_URL)
+
+
+# ---------------------------------------------------------
+# 3. ROLE & PERMISSION HELPERS
+# ---------------------------------------------------------
+def get_all_admins() -> Dict[str, Dict[str, Any]]:
+    data = db.get("admins") or {}
+    return data if isinstance(data, dict) else {}
+
+
+def get_admin_role_record(user_id: int) -> Optional[Dict[str, Any]]:
+    if SUPER_ADMIN_ID and int(user_id) == int(SUPER_ADMIN_ID):
+        return {
+            "user_id": int(user_id),
+            "role": "super_admin",
+            "label": "Super Admin",
+        }
+    admins = get_all_admins()
+    rec = admins.get(str(user_id))
+    if isinstance(rec, dict):
+        rec.setdefault("user_id", int(user_id))
+        return rec
     return None
 
 
-def db_post(path: str, payload: dict):
-    """Appends a record under path using Firebase RTDB POST."""
-    clean_path = path if path.startswith("/") else f"/{path}"
-    if not clean_path.endswith(".json"):
-        clean_path = f"{clean_path}.json"
-    url = f"{FIREBASE_DB_URL}{clean_path}"
-    try:
-        res = requests.post(url, json=payload, timeout=8)
-        return res.status_code in (200, 201)
-    except Exception as e:
-        print(f"[Firebase POST Error] {clean_path}: {e}")
+def is_any_admin(user_id: int) -> bool:
+    return get_admin_role_record(user_id) is not None
+
+
+def is_super_admin(user_id: int) -> bool:
+    return SUPER_ADMIN_ID and int(user_id) == int(SUPER_ADMIN_ID)
+
+
+def is_director(user_id: int) -> bool:
+    rec = get_admin_role_record(user_id)
+    return bool(rec and rec.get("role") in ("super_admin", "director"))
+
+
+def can_manage_admins(user_id: int) -> bool:
+    return is_director(user_id)
+
+
+def can_remove_target_admin(actor_id: int, target_id: int) -> Tuple[bool, str]:
+    if int(target_id) == int(SUPER_ADMIN_ID):
+        return False, "👑 Super Adminን ማንም ማስወገድ አይችልም!"
+    if is_super_admin(actor_id):
+        return True, "OK"
+    if is_director(actor_id):
+        return True, "OK"
+    return False, "❌ ይህን የማድረግ ስልጣን የለህም።"
+
+
+def can_edit_subject(
+    user_id: int,
+    grade: str,
+    section: str,
+    subject: str,
+    stream: Optional[str] = None,
+) -> bool:
+    rec = get_admin_role_record(user_id)
+    if not rec:
         return False
-
-
-def db_put(path: str, payload):
-    """Writes data to a specific Firebase RTDB path."""
-    clean_path = path if path.startswith("/") else f"/{path}"
-    if not clean_path.endswith(".json"):
-        clean_path = f"{clean_path}.json"
-    url = f"{FIREBASE_DB_URL}{clean_path}"
-    try:
-        res = requests.put(url, json=payload, timeout=8)
-        return res.status_code in (200, 201)
-    except Exception as e:
-        print(f"[Firebase PUT Error] {clean_path}: {e}")
-        return False
-
-
-def db_patch(path: str, payload: dict):
-    """Updates specific fields under path using Firebase RTDB PATCH."""
-    clean_path = path if path.startswith("/") else f"/{path}"
-    if not clean_path.endswith(".json"):
-        clean_path = f"{clean_path}.json"
-    url = f"{FIREBASE_DB_URL}{clean_path}"
-    try:
-        res = requests.patch(url, json=payload, timeout=8)
-        return res.status_code in (200, 201)
-    except Exception as e:
-        print(f"[Firebase PATCH Error] {clean_path}: {e}")
-        return False
-
-
-def db_delete(path: str):
-    """Deletes a node from Firebase RTDB."""
-    clean_path = path if path.startswith("/") else f"/{path}"
-    if not clean_path.endswith(".json"):
-        clean_path = f"{clean_path}.json"
-    url = f"{FIREBASE_DB_URL}{clean_path}"
-    try:
-        res = requests.delete(url, timeout=8)
-        return res.status_code in (200, 204)
-    except Exception as e:
-        print(f"[Firebase DELETE Error] {clean_path}: {e}")
-        return False
-
-
-def seed_initial_questions_if_empty():
-    """Seeds Grade 11 common math unit_1 into Firebase RTDB if not already present."""
-    path = "/quiz_bank/grade_11/common/math/units/unit_1"
-    existing = db_get(path)
-    if not existing:
-        db_put(path, INITIAL_UNIT_1_DATA)
-
-
-def fetch_unit_questions(grade: str, stream: str | None, subject_code: str, unit_key: str) -> list[dict]:
-    """Fetches ordered questions for a given grade, stream/common, subject, and unit from Firebase RTDB."""
-    if grade in ("11", "12") and subject_code in ("math", "eng"):
-        path = f"/quiz_bank/grade_{grade}/common/{subject_code}/units/{unit_key}/questions"
-    elif grade in ("11", "12") and stream:
-        path = f"/quiz_bank/grade_{grade}/{stream}/{subject_code}/units/{unit_key}/questions"
-    else:
-        path = f"/quiz_bank/grade_{grade}/{subject_code}/units/{unit_key}/questions"
-
-    data = db_get(path)
-    if isinstance(data, dict):
-        def sort_key(k: str):
-            num_part = "".join(ch for ch in k if ch.isdigit())
-            return (int(num_part) if num_part else 999999, k)
-
-        return [data[k] for k in sorted(data.keys(), key=sort_key) if isinstance(data[k], dict)]
-    elif isinstance(data, list):
-        return [item for item in data if isinstance(item, dict)]
-
-    if grade == "11" and subject_code == "math" and unit_key == "unit_1":
-        q_map = INITIAL_UNIT_1_DATA["questions"]
-        return [q_map[k] for k in sorted(q_map.keys(), key=lambda x: int(x[1:]))]
-    return []
-
-
-def save_user_quiz_attempt(user_id: int, attempt_record: dict):
-    """Saves a completed quiz attempt under the user's history in Firebase RTDB."""
-    db_post(f"/user_results/{user_id}/attempts", attempt_record)
-
-
-def fetch_user_quiz_attempts(user_id: int) -> list[tuple[str, dict]]:
-    """Fetches user's saved quiz attempts sorted newest first."""
-    raw = db_get(f"/user_results/{user_id}/attempts")
-    if not isinstance(raw, dict):
-        return []
-    items = [(k, v) for k, v in raw.items() if isinstance(v, dict)]
-    items.sort(key=lambda pair: pair[1].get("timestamp", ""), reverse=True)
-    return items
-
-
-# ==========================================
-# 3. UI TEXTS & SUBJECT CATALOGS (ENGLISH ONLY)
-# ==========================================
-TEXTS = {
-    "welcome": "Welcome, {}! Welcome to FAF Quiz.",
-    "btn_quiz": "📚 Quiz",
-    "btn_result": "📊 Result",
-    "btn_support": "💬 Support",
-    "btn_about": "ℹ️ About Us",
-    "btn_main_menu": "🏠 Main Menu",
-    "btn_back": "⬅️ Back",
-    "btn_try_again": "🔄 Try Again",
-    "select_grade": "Please select your grade:",
-    "select_stream": "Please select your stream:",
-    "select_subject": "Please select a subject:",
-    "select_unit": "Please select a unit:",
-    "coming_soon": "⏳ Not released yet / Coming soon for this selection.",
-    "available_q": "📌 Total available questions: {}\n\nPlease select the number of questions:",
-    "custom_prompt": "✍️ Enter the number of questions you want (1 to {}):",
-    "exceed_max_capped": "⚠️ Only {} questions are available. Starting with the maximum available ({}) questions.",
-    "invalid_number": "⚠️ Please enter a valid positive number (1 to {}):",
-    "quiz_finished": "🎉 Quiz Completed!\n\n📊 Score: {} out of {} ({}%)\n\n{}",
-    "review_title": "📝 Questions Review:\n",
-    "correct_label": "✅ Correct!",
-    "wrong_label": "❌ Incorrect!",
-    "your_choice": "Your choice",
-    "correct_answer": "Correct answer",
-    "good_job": "👏 Great job! Keep it up!",
-    "keep_trying": "💪 Good effort! Practice more to improve your score.",
-    "quit_confirm": "⚠️ You have an active quiz! Would you like to minimize or cancel it?",
-    "btn_minimize": "🟡 Minimize",
-    "btn_cancel": "❌ Cancel Quiz",
-    "resume_quiz": "🔄 You have an unfinished quiz! Would you like to resume?",
-    "btn_resume": "▶️ Resume",
-    # Result section texts
-    "result_menu_prompt": "📊 Result Section\n\nChoose what you want to view:",
-    "btn_quiz_history": "🕒 Quiz History",
-    "btn_grade_result": "🏫 Grade Result",
-    "no_quiz_history": "📭 You have no saved quiz history yet.",
-    "grade_result_prompt": "🏫 Grade Result\n\nSelect a ranking view or a grade:",
-    "btn_top_in_all": "🏆 Top in All",
-    "top_all_not_ready": "⏳ Top in All is not released yet because all grades, sections, and subjects have not been finalized/closed yet.",
-    "top_grade_not_ready": "⏳ Top in Grade {} is not released yet because all sections and results for this grade are not completed yet.",
-    "top_section_not_ready": "⏳ Top in Section {} is not released yet because results for this section are not completed yet.",
-    "section_not_released": "⏳ Results for Section {} have not been released yet.",
-    "select_section": "🏫 Grade {} — Select a section or view Top in Grade:",
-    "btn_top_in_grade": "🏆 Top in Grade {}",
-    "btn_top_in_class": "🏆 Top in Class ({})",
-    "btn_each_subject": "📘 Each Subject",
-    "btn_all_subjects": "📚 All",
-    "enter_4digit_code": "🔑 Please enter your 4-digit student code to view your result:",
-    "invalid_4digit_code": "⚠️ Invalid code format. Please enter a 4-digit code (e.g., 1234):",
-    "code_not_found": "⚠️ No student record found for code {} in this selection.",
-    # About Us & Feedback texts
-    "about_text": (
-        "ℹ️ About FAF Quiz\n\n"
-        "FAF Quiz is an educational Telegram bot built to help Grade 9–12 students practice "
-        "subject questions, track their learning progress, and check school/class results in one organized place.\n\n"
-        "What You Can Do:\n"
-        "• 📚 Quiz: Practice by grade, stream (Natural & Social Science), subject, and unit, with answer reviews and clear explanations.\n"
-        "• 📊 Result: View your personal quiz history and check grade/section results (including Top rankings when finalized and personal results via your 4-digit code).\n"
-        "• 💬 Support: Reach out for help, report issues, or ask questions.\n\n"
-        "Built for focused study and steady improvement."
-    ),
-    "btn_feedback": "✍️ Feedback",
-    "feedback_prompt": "✍️ Please write your feedback or review about FAF Quiz below:",
-    "feedback_sent": "✅ Thank you! Your feedback has been sent.",
-    "admin_chat_missing": "⚠️ Feedback/Support channel is not configured yet. Please contact the admin directly.",
-    # Support texts
-    "support_text": (
-        "💬 Support & Help Center\n\n"
-        "Quick Help:\n"
-        "• How to practice: Tap 📚 Quiz → Grade → Stream (11–12) → Subject → Unit.\n"
-        "• How to check class results: Tap 📊 Result → Grade Result → Grade & Section → enter your 4-digit student code.\n"
-        "• Need your 4-digit code? Ask your teacher or contact support below.\n\n"
-        "If you have a question or issue, tap Ask Support below and we will reply directly to you here:"
-    ),
-    "btn_ask_support": "📩 Ask Support",
-    "btn_direct_contact": "👤 Direct Contact",
-    "support_prompt": "📩 Please describe your question or issue below. Our support team will reply directly to you:",
-    "support_sent": "✅ Your support message has been sent! You will receive a reply here soon.",
-    # Admin Dashboard texts
-    "admin_unauthorized": "⛔ Access Denied. You are not authorized to open the Admin Dashboard.",
-    "admin_menu_title": "🛠 Admin Dashboard\n\nSelect a management module below:",
-    "btn_adm_result": "📊 Manage Result",
-    "btn_adm_section": "🏫 Manage Section",
-    "btn_adm_quiz": "📚 Manage Quiz",
-    "btn_adm_admin": "👥 Manage Admin",
-    "btn_adm_code": "🔢 Manage Code",
-    "adm_module_soon": "⏳ This module will be activated in the next step.",
-    "adm_sec_title": "🏫 Manage Section\n\nChoose an action:",
-    "btn_add_section": "➕ Add Section",
-    "btn_add_students": "➕ Add Students",
-    "btn_edit_section": "✏️ Edit Section",
-    "btn_edit_student": "✏️ Edit Student",
-    "btn_view_roster": "📋 View Roster & Codes",
-    "btn_delete_all_roster": "🗑 Delete All Roster",
-    "adm_res_title": "📊 Manage Result\n\nChoose an action:",
-    "btn_add_result": "➕ Add Result",
-    "btn_edit_result": "✏️ Edit Result",
-    "btn_release_close": "🔓 Release / 🔒 Close",
-    "btn_delete_all_results": "🗑 Delete All Results",
-}
-
-GRADE_9_10_SUBJECTS = [
-    ("English", "eng"),
-    ("Maths", "math"),
-    ("Economics", "eco"),
-    ("Geography", "geo"),
-    ("Physics", "phy"),
-    ("Biology", "bio"),
-    ("Chemistry", "chem"),
-    ("Citizenship", "cit"),
-    ("History", "his"),
-    ("IT", "it"),
-    ("HPE", "hpe"),
-    ("Amharic", "amh"),
-    ("Silt'igna", "slt"),
-]
-
-NATURAL_SUBJECTS = [
-    ("Maths", "math"),
-    ("English", "eng"),
-    ("Physics", "phy"),
-    ("Biology", "bio"),
-    ("Chemistry", "chem"),
-    ("IT", "it"),
-    ("Agriculture", "agri"),
-    ("Construction", "const"),
-]
-
-SOCIAL_SUBJECTS = [
-    ("Maths", "math"),
-    ("English", "eng"),
-    ("Economics", "eco"),
-    ("Geography", "geo"),
-    ("History", "his"),
-    ("Journalism", "jour"),
-    ("Citizenship", "cit"),
-]
-
-SUBJECT_NAME_MAP = {code: name for name, code in (GRADE_9_10_SUBJECTS + NATURAL_SUBJECTS + SOCIAL_SUBJECTS)}
-
-HEADER_TO_SUBJ_CODE = {
-    "SILT": "slt",
-    "SILT'IGNA": "slt",
-    "AMHA": "amh",
-    "AMHARIC": "amh",
-    "ENG": "eng",
-    "ENGLISH": "eng",
-    "MATHES": "math",
-    "MATHS": "math",
-    "MATH": "math",
-    "MATHEMATICS": "math",
-    "PHY": "phy",
-    "PHYSICS": "phy",
-    "CHEM": "chem",
-    "CHEMISTRY": "chem",
-    "BIO": "bio",
-    "BIOLOGY": "bio",
-    "GEO": "geo",
-    "GEOGRAPHY": "geo",
-    "HIST": "his",
-    "HISTORY": "his",
-    "CITIZEN": "cit",
-    "CITIZENSHIP": "cit",
-    "ECO": "eco",
-    "ECONOMICS": "eco",
-    "I.T": "it",
-    "IT": "it",
-    "HPE": "hpe",
-    "AGRI": "agri",
-    "AGRICULTURE": "agri",
-    "CONST": "const",
-    "CONSTRUCTION": "const",
-    "JOUR": "jour",
-    "JOURNALISM": "jour",
-}
-
-
-# ==========================================
-# 4. HELPER FUNCTIONS (PLAIN SAFE TEXT + CLEAN CHAT)
-# ==========================================
-async def delete_user_message(update: Update):
-    if update.message:
-        try:
-            await update.message.delete()
-        except Exception:
-            pass
-
-
-async def cleanup_prompt_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
-    msg_id = context.user_data.pop("prompt_msg_id", None)
-    if msg_id:
-        try:
-            await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
-        except Exception:
-            pass
-
-
-def clear_input_states(context: ContextTypes.DEFAULT_TYPE):
-    keys_to_clear = [
-        "waiting_for_custom_count",
-        "waiting_for_student_code",
-        "waiting_for_feedback",
-        "waiting_for_support",
-        "adm_state",
-    ]
-    for k in keys_to_clear:
-        context.user_data.pop(k, None)
-
-
-async def edit_or_send(update: Update, text: str, reply_markup=None):
-    """Edits current message on callback or sends a clean reply without Markdown parser crashes."""
-    query = update.callback_query
-    if query:
-        await query.answer()
-        try:
-            await query.edit_message_text(text=text, reply_markup=reply_markup)
-            return
-        except Exception:
-            pass
-
-    if update.message:
-        await delete_user_message(update)
-        await update.message.reply_text(text=text, reply_markup=reply_markup)
-
-
-async def send_long_text(update: Update, full_text: str, reply_markup=None):
-    """Splits long text safely to stay within Telegram's 4096-character limit."""
-    chunks = [full_text[i : i + 3900] for i in range(0, len(full_text), 3900)] or [full_text]
-    if len(chunks) == 1:
-        await edit_or_send(update, chunks[0], reply_markup)
-    else:
-        for part in chunks[:-1]:
-            if update.callback_query and update.callback_query.message:
-                await update.callback_query.message.reply_text(part)
-            elif update.message:
-                await update.message.reply_text(part)
-        await edit_or_send(update, chunks[-1], reply_markup)
-
-
-def is_authorized_admin(user) -> bool:
-    """Checks if a Telegram user is authorized to access /admin."""
-    if not user:
-        return False
-    uid_str = str(user.id)
-    uname_lower = (user.username or "").lower()
-
-    if SUPER_ADMIN_ID and uid_str == SUPER_ADMIN_ID:
+    role = rec.get("role")
+    if role in ("super_admin", "director"):
         return True
-    if ADMIN_CHAT_ID and uid_str == ADMIN_CHAT_ID:
-        return True
-    if ADMIN_USERNAME and uname_lower == ADMIN_USERNAME.lower():
-        return True
-
-    admins_map = db_get("/admins")
-    if isinstance(admins_map, dict) and uid_str in admins_map:
+    if role == "homeroom":
+        # ስምጠሪ በ Each Subject ውስጥ እጁን ማስገባት አይችልም!
+        return False
+    if role == "teacher":
+        if str(rec.get("grade")) != str(grade):
+            return False
+        if stream and rec.get("stream") and str(rec.get("stream")) != str(stream):
+            return False
+        if str(rec.get("subject", "")).lower() != str(subject).lower():
+            return False
+        allowed_sections = rec.get("sections", [])
+        if allowed_sections and str(section).upper() not in [
+            str(s).upper() for s in allowed_sections
+        ]:
+            return False
         return True
     return False
 
 
-def normalize_student_name(raw: str) -> str:
-    """Normalizes student names to uppercase single-spaced form for consistent matching."""
-    cleaned = re.sub(r"\s+", " ", (raw or "").strip()).upper()
-    return cleaned
+def can_manage_section(
+    user_id: int, grade: str, section: str, stream: Optional[str] = None
+) -> bool:
+    rec = get_admin_role_record(user_id)
+    if not rec:
+        return False
+    role = rec.get("role")
+    if role in ("super_admin", "director"):
+        return True
+    if role == "homeroom":
+        if str(rec.get("grade")) != str(grade):
+            return False
+        if stream and rec.get("stream") and str(rec.get("stream")) != str(stream):
+            return False
+        if str(rec.get("section", "")).upper() != str(section).upper():
+            return False
+        return True
+    return False
 
 
-def canonical_name_key(raw: str) -> str:
-    """Creates a punctuation/slash-insensitive canonical key for matching similar name spellings."""
-    norm = normalize_student_name(raw)
-    return re.sub(r"[^A-Z0-9\s]", " ", norm)
+def register_user_activity(user) -> None:
+    if not user:
+        return
+    uid = str(user.id)
+    existing = db.get(f"users/{uid}") or {}
+    payload = {
+        "user_id": user.id,
+        "first_name": user.first_name or "",
+        "username": user.username or "",
+        "last_seen": datetime.utcnow().isoformat(),
+    }
+    if not existing.get("joined_at"):
+        payload["joined_at"] = datetime.utcnow().isoformat()
+    db.patch(f"users/{uid}", payload)
 
 
-def normalize_sex(raw: str | None) -> str:
-    """Normalizes optional sex value to M, F, or empty string."""
-    if not raw:
-        return ""
-    val = str(raw).strip().upper()
-    if val in ("M", "MALE"):
-        return "M"
-    if val in ("F", "FEMALE"):
-        return "F"
-    return ""
+# ---------------------------------------------------------
+# 4. DATA PATHS & SCORING HELPERS
+# ---------------------------------------------------------
+def section_key(grade: str, section: str, stream: Optional[str] = None) -> str:
+    sec = section.strip().upper()
+    if grade in STREAM_GRADES and stream:
+        st = stream.strip().replace(" ", "_")
+        return f"G{grade}_{st}_{sec}"
+    return f"G{grade}_{sec}"
 
 
-def get_section_db_path(grade: str, stream: str | None, section_code: str | None = None) -> str:
-    """Builds canonical Firebase path for school sections and students."""
-    stream_key = stream if (grade in ("11", "12") and stream in ("nat", "soc")) else "general"
-    base = f"/school_sections/grade_{grade}/{stream_key}"
-    if section_code:
-        return f"{base}/{section_code.upper()}"
-    return base
+def get_subjects_for(grade: str, stream: Optional[str] = None) -> List[str]:
+    if grade in STREAM_GRADES:
+        st = stream if stream in STREAMS else "Natural Science"
+        return SUBJECTS_BY_GRADE_STREAM[grade][st]
+    return SUBJECTS_BY_GRADE_STREAM.get(grade, [])
 
 
-def get_result_section_db_path(grade: str, sec_code: str) -> str:
-    """Builds canonical Firebase path for published/managed section results."""
-    return f"/school_results/sections/grade_{grade}/{sec_code.upper()}"
-
-
-def collect_all_used_codes() -> set[str]:
-    """Collects all currently assigned 4-digit student codes across the school to avoid collisions."""
-    used: set[str] = set()
-    root = db_get("/school_sections")
-    if not isinstance(root, dict):
-        return used
-    for g_val in root.values():
-        if not isinstance(g_val, dict):
-            continue
-        for st_val in g_val.values():
-            if not isinstance(st_val, dict):
-                continue
-            for sec_val in st_val.values():
-                if not isinstance(sec_val, dict):
-                    continue
-                students = sec_val.get("students")
+def generate_unique_4digit_code() -> str:
+    existing_codes = set()
+    sections = db.get("school_sections") or {}
+    if isinstance(sections, dict):
+        for sec_data in sections.values():
+            if isinstance(sec_data, dict):
+                students = sec_data.get("students") or {}
                 if isinstance(students, dict):
-                    used.update(str(k) for k in students.keys())
-    return used
+                    for st in students.values():
+                        if isinstance(st, dict) and st.get("code"):
+                            existing_codes.add(str(st["code"]))
+
+    results = db.get("school_results") or {}
+    if isinstance(results, dict):
+        for sec_res in results.values():
+            if isinstance(sec_res, dict):
+                by_code = sec_res.get("by_code") or {}
+                if isinstance(by_code, dict):
+                    existing_codes.update(str(k) for k in by_code.keys())
+
+    for _ in range(500):
+        code = str(random.randint(1000, 9999))
+        if code not in existing_codes:
+            return code
+    return str(random.randint(1000, 9999))
 
 
-def generate_unique_4digit_code(used_codes: set[str]) -> str:
-    """Generates a unique 4-digit code (1000–9999) not in used_codes."""
-    for _ in range(5000):
-        candidate = str(random.randint(1000, 9999))
-        if candidate not in used_codes:
-            used_codes.add(candidate)
-            return candidate
-    raise RuntimeError("Exhausted available 4-digit student codes.")
+def compute_subject_total_and_map(
+    sec_results: Dict[str, Any], subject: str
+) -> Tuple[Dict[str, float], List[str]]:
+    """
+    በአንድ ሴክሽን ስር ለአንድ ትምህርት የተመዘገቡ ፈተናዎችን ድምር (Total / Sum) ያሰላል።
+    የተመለሰው: (code -> total_score, list_of_exam_titles)
+    """
+    by_code = sec_results.get("by_code") or {}
+    exam_titles_order = sec_results.get("exam_titles") or []
+    totals: Dict[str, float] = {}
 
-
-def parse_students_from_text(raw_text: str) -> list[dict]:
-    """Parses student names (and optional M/F sex) from multi-line pasted text."""
-    results: list[dict] = []
-    skip_words = {"R.NO", "NAME", "NAME OF STUDENT", "SEX", "AGE", "SEMESTER", "TOTAL", "AVERAGE", "RANK"}
-    for line in raw_text.splitlines():
-        line = line.strip()
-        if not line:
+    for code, entry in by_code.items():
+        if not isinstance(entry, dict):
             continue
-        line = re.sub(r"^\d+[\.\)\-\:\s]+", "", line).strip()
-        if not line:
-            continue
-
-        sex_val = ""
-        name_part = line
-        if "," in line or "|" in line or "\t" in line:
-            parts = [p.strip() for p in re.split(r"[,|\t]", line) if p.strip()]
-            if len(parts) >= 2 and normalize_sex(parts[-1]):
-                sex_val = normalize_sex(parts[-1])
-                name_part = " ".join(parts[:-1])
-            else:
-                name_part = parts[0]
+        subj_map = (entry.get("subjects") or {}).get(subject) or {}
+        if isinstance(subj_map, dict):
+            s_total = sum(float(v) for v in subj_map.values() if isinstance(v, (int, float)))
+            totals[str(code)] = round(s_total, 2)
         else:
-            tokens = line.split()
-            if len(tokens) >= 2 and normalize_sex(tokens[-1]):
-                sex_val = normalize_sex(tokens[-1])
-                name_part = " ".join(tokens[:-1])
+            totals[str(code)] = 0.0
 
-        norm_name = normalize_student_name(name_part)
-        if not norm_name or norm_name in skip_words or norm_name.startswith("NAME OF HOME ROOM"):
+    return totals, list(exam_titles_order)
+
+
+def build_auto_roster_from_subjects(
+    grade: str, section: str, stream: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Each Subject ውጤቶችን በመጠቀም በራሱ ጊዜ ሮስተር ያዘጋጃል።
+    """
+    s_key = section_key(grade, section, stream)
+    sec_meta = db.get(f"school_sections/{s_key}") or {}
+    students = sec_meta.get("students") or {}
+    sec_results = db.get(f"school_results/{s_key}") or {}
+    subjects = get_subjects_for(grade, stream)
+
+    roster_rows = {}
+    for code, st_info in students.items():
+        if not isinstance(st_info, dict):
             continue
-        results.append({"name": norm_name, "sex": sex_val})
-    return results
+        name = st_info.get("name", f"Student_{code}")
+        per_subj = {}
+        grand_total = 0.0
+        for subj in subjects:
+            t_map, _ = compute_subject_total_and_map(sec_results, subj)
+            val = t_map.get(str(code), 0.0)
+            per_subj[subj] = val
+            grand_total += val
+        avg = round(grand_total / len(subjects), 2) if subjects else 0.0
+        roster_rows[str(code)] = {
+            "name": name,
+            "subjects": per_subj,
+            "total": round(grand_total, 2),
+            "average": avg,
+        }
+
+    auto_roster = {
+        "generated_at": datetime.utcnow().isoformat(),
+        "section_key": s_key,
+        "subjects": subjects,
+        "students": roster_rows,
+    }
+    db.put(f"school_rosters/{s_key}/auto_roster", auto_roster)
+    return auto_roster
 
 
-def parse_students_from_spreadsheet(file_bytes: bytes, filename: str) -> list[dict]:
-    """Extracts unique student names (and optional sex) from .xlsx or .csv roster files."""
-    lower_name = (filename or "").lower()
-    rows_2d: list[list] = []
+def compare_rosters(
+    auto_roster: Dict[str, Any], submitted_rows: List[Dict[str, Any]]
+) -> Tuple[bool, List[str]]:
+    """
+    Auto Roster እና Homeroom Rosterን ያነጻጽራል።
+    ልዩነት ወይም ክፍተት ካለ የትኛው ቦታ እንደሆነ ዝርዝር ይመልሳል።
+    """
+    mismatches: List[str] = []
+    auto_students = auto_roster.get("students") or {}
 
-    if lower_name.endswith(".csv") or lower_name.endswith(".txt"):
-        decoded = file_bytes.decode("utf-8-sig", errors="replace")
-        reader = csv.reader(io.StringIO(decoded))
-        rows_2d = list(reader)
-    elif lower_name.endswith(".xlsx") or lower_name.endswith(".xlsm"):
-        if openpyxl is None:
-            raise RuntimeError("openpyxl is not installed on the server. Add openpyxl to requirements.txt.")
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-        chosen_sheet = wb.sheetnames[0]
-        for candidate in ("1st rank", "Sheet2", "Students", "Roster"):
-            if candidate in wb.sheetnames:
-                chosen_sheet = candidate
-                break
-        ws = wb[chosen_sheet]
-        for r in range(1, ws.max_row + 1):
-            rows_2d.append([ws.cell(r, c).value for c in range(1, ws.max_column + 1)])
-    else:
-        raise ValueError("Unsupported file format. Please upload an .xlsx or .csv file.")
-
-    name_col = None
-    sex_col = None
-    sem_col = None
-    start_row = 0
-
-    for idx, row in enumerate(rows_2d[:15]):
-        for c_idx, cell in enumerate(row):
-            cell_str = normalize_student_name(str(cell)) if cell is not None else ""
-            if "NAME OF STUDENT" in cell_str or cell_str in ("NAME", "STUDENT NAME", "FULL NAME"):
-                name_col = c_idx
-                start_row = idx + 1
-            elif cell_str in ("SEX", "GENDER"):
-                sex_col = c_idx
-            elif cell_str == "SEMESTER":
-                sem_col = c_idx
-        if name_col is not None:
-            break
-
-    if name_col is None:
-        name_col = 1 if (rows_2d and len(rows_2d[0]) > 1) else 0
-        start_row = 0
-
-    extracted: list[dict] = []
-    seen_names: set[str] = set()
-    invalid_markers = {
-        "NAME OF STUDENT",
-        "STUDENT NAME",
-        "FULL NAME",
-        "COLUMN1",
-        "COLUMN2",
-        "R.NO",
-        "R. NO",
-        "TOTAL",
-        "AVERAGE",
-        "RANK",
-        "1ST",
-        "2ND",
-        "AVE",
+    # Name -> code lookup
+    name_to_code = {
+        str(info.get("name", "")).strip().lower(): str(code)
+        for code, info in auto_students.items()
     }
 
-    for row in rows_2d[start_row:]:
-        if name_col >= len(row):
-            continue
-        raw_val = row[name_col]
-        if raw_val is None:
-            continue
+    for idx, row in enumerate(submitted_rows, start=1):
+        raw_name = str(row.get("name", "")).strip()
+        code = str(row.get("code", "")).strip()
+        if not code and raw_name.lower() in name_to_code:
+            code = name_to_code[raw_name.lower()]
 
-        raw_str = str(raw_val).strip()
-        if not raw_str or raw_str.isdigit():
-            continue
-
-        norm_name = normalize_student_name(raw_str)
-        if (
-            not norm_name
-            or norm_name in invalid_markers
-            or norm_name.startswith("NAME OF HOME ROOM")
-            or norm_name.startswith("2018 E.C")
-            or len(norm_name) < 3
-        ):
+        if not code or code not in auto_students:
+            mismatches.append(
+                f"• ረድፍ {idx} ({raw_name or code}): በAuto Roster ውስጥ ያልተመዘገበ ወይም ስሙ/ኮዱ ያልተመሳሰለ ተማሪ።"
+            )
             continue
 
-        if sem_col is not None and sem_col < len(row):
-            sem_val = normalize_student_name(str(row[sem_col] or ""))
-            if sem_val in ("2ND", "AVE"):
-                continue
+        auto_st = auto_students[code]
+        if raw_name and raw_name.lower() != str(auto_st.get("name", "")).strip().lower():
+            mismatches.append(
+                f"• ኮድ {code} ({auto_st.get('name')}): የተገባው ስም '{raw_name}' ከተመዘገበው '{auto_st.get('name')}' ጋር አይመሳሰልም።"
+            )
 
-        sex_val = ""
-        if sex_col is not None and sex_col < len(row) and row[sex_col] is not None:
-            sex_val = normalize_sex(str(row[sex_col]))
+        # Subject-by-subject check if provided
+        for subj, sub_val in (row.get("subjects") or {}).items():
+            if subj in (auto_st.get("subjects") or {}):
+                auto_val = float(auto_st["subjects"][subj])
+                if abs(auto_val - float(sub_val)) > 0.01:
+                    mismatches.append(
+                        f"• {auto_st.get('name')} [{code}] - {subj}: Auto Roster = {auto_val}፣ የገባው = {sub_val}"
+                    )
 
-        if norm_name not in seen_names:
-            seen_names.add(norm_name)
-            extracted.append({"name": norm_name, "sex": sex_val})
+        if "total" in row and row["total"] is not None:
+            auto_tot = float(auto_st.get("total", 0.0))
+            if abs(auto_tot - float(row["total"])) > 0.01:
+                mismatches.append(
+                    f"• {auto_st.get('name')} [{code}] - Total: Auto Roster = {auto_tot}፣ የገባው = {row['total']}"
+                )
 
-    return extracted
-
-
-def _read_rows_from_spreadsheet(file_bytes: bytes, filename: str) -> list[list]:
-    lower_name = (filename or "").lower()
-    if lower_name.endswith(".csv") or lower_name.endswith(".txt"):
-        decoded = file_bytes.decode("utf-8-sig", errors="replace")
-        return list(csv.reader(io.StringIO(decoded)))
-    elif lower_name.endswith(".xlsx") or lower_name.endswith(".xlsm"):
-        if openpyxl is None:
-            raise RuntimeError("openpyxl is not installed on the server. Add openpyxl to requirements.txt.")
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-        chosen_sheet = wb.sheetnames[0]
-        for candidate in ("1st rank", "Sheet2", "Roster"):
-            if candidate in wb.sheetnames:
-                chosen_sheet = candidate
-                break
-        ws = wb[chosen_sheet]
-        return [[ws.cell(r, c).value for c in range(1, ws.max_column + 1)] for r in range(1, ws.max_row + 1)]
-    else:
-        raise ValueError("Unsupported file format. Please upload an .xlsx or .csv file.")
+    return (len(mismatches) == 0), mismatches
 
 
-def parse_roster_scores_from_spreadsheet(file_bytes: bytes, filename: str) -> dict[str, dict]:
-    """
-    Parses multi-subject roster scores from .xlsx or .csv without guessing unknown marks.
-    Returns mapping: normalized_student_name -> {"subjects": {subj_code: float}, "average": float|None, "total": float|None}
-    """
-    rows_2d = _read_rows_from_spreadsheet(file_bytes, filename)
-    name_col = None
-    sem_col = None
-    avg_col = None
-    tot_col = None
-    subj_cols: dict[int, str] = {}
-    start_row = 0
-
-    for idx, row in enumerate(rows_2d[:15]):
-        found_name = False
-        temp_subjs: dict[int, str] = {}
-        temp_sem = None
-        temp_avg = None
-        temp_tot = None
-        for c_idx, cell in enumerate(row):
-            if cell is None:
-                continue
-            h_norm = normalize_student_name(str(cell))
-            if "NAME OF STUDENT" in h_norm or h_norm in ("NAME", "STUDENT NAME", "FULL NAME"):
-                name_col = c_idx
-                found_name = True
-            elif h_norm == "SEMESTER":
-                temp_sem = c_idx
-            elif h_norm in ("AVERAGE", "AVG"):
-                temp_avg = c_idx
-            elif h_norm in ("TOTAL", "SUM"):
-                temp_tot = c_idx
-            elif h_norm in HEADER_TO_SUBJ_CODE:
-                temp_subjs[c_idx] = HEADER_TO_SUBJ_CODE[h_norm]
-
-        if found_name and temp_subjs:
-            sem_col = temp_sem
-            avg_col = temp_avg
-            tot_col = temp_tot
-            subj_cols = temp_subjs
-            start_row = idx + 1
-            break
-
-    if name_col is None or not subj_cols:
-        raise ValueError("Could not detect Student Name and Subject columns in the roster file.")
-
-    parsed_map: dict[str, dict] = {}
-    for row in rows_2d[start_row:]:
-        if name_col >= len(row) or row[name_col] is None:
-            continue
-        raw_name = str(row[name_col]).strip()
-        if not raw_name or raw_name.isdigit():
-            continue
-
-        norm_name = normalize_student_name(raw_name)
-        if (
-            norm_name in ("NAME OF STUDENT", "STUDENT NAME", "TOTAL", "AVERAGE", "RANK", "1ST", "2ND", "AVE")
-            or norm_name.startswith("NAME OF HOME ROOM")
-            or norm_name.startswith("2018 E.C")
-            or len(norm_name) < 3
-        ):
-            continue
-
-        if sem_col is not None and sem_col < len(row):
-            sem_val = normalize_student_name(str(row[sem_col] or ""))
-            if sem_val in ("2ND", "AVE"):
-                continue
-
-        subj_scores: dict[str, float] = {}
-        for c_idx, s_code in subj_cols.items():
-            if c_idx < len(row) and row[c_idx] is not None:
-                try:
-                    val = float(row[c_idx])
-                    subj_scores[s_code] = val
-                except (ValueError, TypeError):
-                    pass
-
-        avg_val = None
-        if avg_col is not None and avg_col < len(row) and row[avg_col] is not None:
-            try:
-                avg_val = float(row[avg_col])
-            except (ValueError, TypeError):
-                avg_val = None
-
-        tot_val = None
-        if tot_col is not None and tot_col < len(row) and row[tot_col] is not None:
-            try:
-                tot_val = float(row[tot_col])
-            except (ValueError, TypeError):
-                tot_val = None
-
-        if subj_scores or avg_val is not None:
-            parsed_map[norm_name] = {
-                "subjects": subj_scores,
-                "average": avg_val,
-                "total": tot_val,
-            }
-
-    return parsed_map
+# ---------------------------------------------------------
+# 5. KEYBOARDS (MAIN MENU & ADMIN DASHBOARD)
+# ---------------------------------------------------------
+def main_menu_keyboard(user_id: int) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton("📝 Quiz"), KeyboardButton("📊 Result")],
+    ]
+    if is_any_admin(user_id):
+        rows.append([KeyboardButton("🛠 Admin Dashboard")])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
-def parse_single_subject_file(file_bytes: bytes, filename: str) -> dict:
-    """
-    Parses a single-subject score sheet (.xlsx / .csv) by extracting top numeric/header columns
-    without guessing titles. Returns:
-      {
-        "columns": [{"col_idx": int, "header_label": str, "has_named_title": bool, "sample_values": list[float]}],
-        "student_rows": [{"name": str, "marks": dict[int, float]}]
-      }
-    """
-    rows_2d = _read_rows_from_spreadsheet(file_bytes, filename)
-    name_col = None
-    header_row_idx = None
-
-    for idx, row in enumerate(rows_2d[:15]):
-        for c_idx, cell in enumerate(row):
-            if cell is None:
-                continue
-            c_norm = normalize_student_name(str(cell))
-            if "NAME OF STUDENT" in c_norm or c_norm in ("NAME", "STUDENT NAME", "FULL NAME"):
-                name_col = c_idx
-                header_row_idx = idx
-                break
-        if name_col is not None:
-            break
-
-    if name_col is None:
-        name_col = 1 if (rows_2d and len(rows_2d[0]) > 1) else 0
-        header_row_idx = 0
-
-    header_row = rows_2d[header_row_idx] if header_row_idx < len(rows_2d) else []
-    data_start = header_row_idx + 1
-
-    # Detect numeric mark columns (excluding name_col and obvious roll/sex/total/avg columns)
-    candidate_cols: list[int] = []
-    for c_idx in range(len(header_row)):
-        if c_idx == name_col:
-            continue
-        h_raw = str(header_row[c_idx]).strip() if header_row[c_idx] is not None else ""
-        h_norm = normalize_student_name(h_raw)
-        if h_norm in ("R.NO", "R. NO", "NO", "SEX", "GENDER", "AGE", "TOTAL", "SUM", "AVERAGE", "AVG", "RANK"):
-            continue
-        # Check if this column contains numeric scores in data rows
-        has_num = False
-        for r in rows_2d[data_start : data_start + 15]:
-            if c_idx < len(r) and r[c_idx] is not None:
-                try:
-                    float(r[c_idx])
-                    has_num = True
-                    break
-                except (ValueError, TypeError):
-                    pass
-        if has_num or h_raw:
-            candidate_cols.append(c_idx)
-
-    student_rows: list[dict] = []
-    for row in rows_2d[data_start:]:
-        if name_col >= len(row) or row[name_col] is None:
-            continue
-        raw_name = str(row[name_col]).strip()
-        if not raw_name or raw_name.isdigit():
-            continue
-        norm_name = normalize_student_name(raw_name)
-        if (
-            not norm_name
-            or norm_name in ("NAME OF STUDENT", "STUDENT NAME", "TOTAL", "AVERAGE", "RANK", "1ST", "2ND", "AVE")
-            or norm_name.startswith("NAME OF HOME ROOM")
-            or len(norm_name) < 3
-        ):
-            continue
-
-        marks_map: dict[int, float] = {}
-        for c_idx in candidate_cols:
-            if c_idx < len(row) and row[c_idx] is not None:
-                try:
-                    marks_map[c_idx] = float(row[c_idx])
-                except (ValueError, TypeError):
-                    pass
-
-        if marks_map:
-            student_rows.append({"name": norm_name, "marks": marks_map})
-
-    # Keep only columns that actually have numeric marks in student_rows
-    active_cols = [c_idx for c_idx in candidate_cols if any(c_idx in sr["marks"] for sr in student_rows)]
-    if not active_cols or not student_rows:
-        raise ValueError("No student names with numeric scores found in the uploaded file.")
-
-    columns_meta: list[dict] = []
-    for pos, c_idx in enumerate(active_cols, start=1):
-        h_raw = str(header_row[c_idx]).strip() if c_idx < len(header_row) and header_row[c_idx] is not None else ""
-        # Consider header a named exam title only if it contains letters and is not a generic marker/number
-        has_named_title = bool(re.search(r"[A-Za-z]", h_raw)) and normalize_student_name(h_raw) not in (
-            "COLUMN1", "COLUMN2", "SCORE", "MARK", "MARKS", "RESULT", "VALUE"
+def admin_dashboard_inline(user_id: int) -> InlineKeyboardMarkup:
+    buttons = [
+        [
+            InlineKeyboardButton("📊 Manage Result", callback_data="adm_menu:result"),
+            InlineKeyboardButton("🏫 Manage Section", callback_data="adm_menu:section"),
+        ],
+        [
+            InlineKeyboardButton("📚 Manage Quiz", callback_data="adm_menu:quiz"),
+            InlineKeyboardButton("🔢 Manage Code", callback_data="adm_menu:code"),
+        ],
+    ]
+    if can_manage_admins(user_id):
+        buttons.append(
+            [InlineKeyboardButton("👥 Manage Admin", callback_data="adm_menu:admin")]
         )
-        samples = [sr["marks"][c_idx] for sr in student_rows[:5] if c_idx in sr["marks"]]
-        columns_meta.append({
-            "order": pos,
-            "col_idx": c_idx,
-            "header_label": h_raw or f"Mark #{pos}",
-            "has_named_title": has_named_title,
-            "sample_values": samples,
-        })
-
-    return {"columns": columns_meta, "student_rows": student_rows}
+    buttons.append(
+        [
+            InlineKeyboardButton("📈 Status", callback_data="adm_menu:status"),
+            InlineKeyboardButton("📢 Broadcast", callback_data="adm_menu:broadcast"),
+        ]
+    )
+    return InlineKeyboardMarkup(buttons)
 
 
-def match_student_in_section(query_name: str, registered_students: dict[str, dict]) -> tuple[str | None, dict | None]:
-    """
-    Matches a name against registered students in a section using exact normalized name,
-    canonical (punctuation-stripped) name, or high-confidence full token match.
-    """
-    q_norm = normalize_student_name(query_name)
-    q_canon = " ".join(canonical_name_key(query_name).split())
-    q_tokens = set(q_canon.split())
-
-    for code_k, stu_v in registered_students.items():
-        if not isinstance(stu_v, dict):
-            continue
-        s_norm = normalize_student_name(stu_v.get("name", ""))
-        if s_norm == q_norm:
-            return str(code_k), stu_v
-
-    for code_k, stu_v in registered_students.items():
-        if not isinstance(stu_v, dict):
-            continue
-        s_canon = " ".join(canonical_name_key(stu_v.get("name", "")).split())
-        if s_canon and s_canon == q_canon:
-            return str(code_k), stu_v
-
-    if len(q_tokens) >= 2:
-        for code_k, stu_v in registered_students.items():
-            if not isinstance(stu_v, dict):
-                continue
-            s_tokens = set(" ".join(canonical_name_key(stu_v.get("name", "")).split()).split())
-            if s_tokens and (q_tokens.issubset(s_tokens) or s_tokens.issubset(q_tokens)) and len(q_tokens & s_tokens) >= 2:
-                return str(code_k), stu_v
-
-    return None, None
-
-
-def _extract_numeric_score(entry) -> float | None:
-    if isinstance(entry, dict):
-        val = entry.get("score")
-        return float(val) if isinstance(val, (int, float)) else None
-    if isinstance(entry, (int, float)):
-        return float(entry)
-    return None
-
-
-def recompute_student_average_from_subjects(stu_rec: dict):
-    """Updates stu_rec['average'] strictly from recorded numeric subject scores without guessing."""
-    subjs = stu_rec.get("subjects") if isinstance(stu_rec.get("subjects"), dict) else {}
-    scores: list[float] = []
-    for _, s_val in subjs.items():
-        if isinstance(s_val, dict):
-            # If assessments dict exists under subject, sum/average them cleanly
-            assessments = s_val.get("assessments")
-            if isinstance(assessments, dict) and assessments:
-                vals = [float(a["score"]) for a in assessments.values() if isinstance(a, dict) and isinstance(a.get("score"), (int, float))]
-                if vals:
-                    scores.append(sum(vals))
-                continue
-            sc = _extract_numeric_score(s_val)
-            if sc is not None:
-                scores.append(sc)
-        else:
-            sc = _extract_numeric_score(s_val)
-            if sc is not None:
-                scores.append(sc)
-
-    if scores:
-        stu_rec["average"] = round(sum(scores) / len(scores), 2)
-    else:
-        stu_rec["average"] = None
-
-
-def recompute_and_sync_top_lists():
-    """
-    Recomputes Top 1-10 lists strictly from stored scores/averages for closed sections,
-    closed grades, and closed school-wide results without inventing scores.
-    """
-    meta = db_get("/school_results/meta") or {}
-    all_closed = bool(meta.get("all_closed", False))
-    grades_closed = meta.get("grades_closed") if isinstance(meta.get("grades_closed"), dict) else {}
-
-    all_students_pool: list[dict] = []
-
-    for g in ("9", "10", "11", "12"):
-        sec_map = db_get(f"/school_results/sections/grade_{g}") or {}
-        if not isinstance(sec_map, dict):
-            continue
-
-        grade_pool: list[dict] = []
-        for sec_code, sec_obj in sec_map.items():
-            if not isinstance(sec_obj, dict):
-                continue
-            sec_closed = bool(sec_obj.get("closed", False))
-            stu_map = sec_obj.get("students") if isinstance(sec_obj.get("students"), dict) else {}
-
-            sec_entries: list[dict] = []
-            for _, stu_obj in stu_map.items():
-                if not isinstance(stu_obj, dict):
-                    continue
-                avg_val = stu_obj.get("average")
-                if avg_val is None:
-                    continue
-                try:
-                    avg_num = float(avg_val)
-                except (ValueError, TypeError):
-                    continue
-
-                subjs = stu_obj.get("subjects") if isinstance(stu_obj.get("subjects"), dict) else {}
-                math_entry = subjs.get("math")
-                eng_entry = subjs.get("eng")
-                math_val = math_entry.get("score") if isinstance(math_entry, dict) else (math_entry if math_entry is not None else "N/A")
-                eng_val = eng_entry.get("score") if isinstance(eng_entry, dict) else (eng_entry if eng_entry is not None else "N/A")
-
-                row_item = {
-                    "name": stu_obj.get("name", "Student"),
-                    "section": f"{g}{sec_code}",
-                    "average": round(avg_num, 2),
-                    "math": math_val,
-                    "eng": eng_val,
-                }
-                sec_entries.append(row_item)
-                grade_pool.append(row_item)
-                all_students_pool.append(row_item)
-
-            if sec_closed:
-                top_sec = sorted(sec_entries, key=lambda x: x["average"], reverse=True)[:10]
-                db_put(f"/school_results/top_lists/by_section/{sec_code}", top_sec)
-
-        if bool(grades_closed.get(g, False)):
-            top_grade = sorted(grade_pool, key=lambda x: x["average"], reverse=True)[:10]
-            db_put(f"/school_results/top_lists/by_grade/grade_{g}", top_grade)
-
-    if all_closed:
-        top_all = sorted(all_students_pool, key=lambda x: x["average"], reverse=True)[:10]
-        db_put("/school_results/top_lists/all", top_all)
-
-
-def build_question_count_keyboard(total_available: int) -> list[list[InlineKeyboardButton]]:
-    keyboard: list[list[InlineKeyboardButton]] = []
-    presets: list[int] = []
-
-    if total_available >= 30:
-        presets = [10, 15, 30]
-    elif total_available >= 15:
-        presets = [5, 10, 15]
-    elif total_available >= 10:
-        presets = [5, 10]
-    elif total_available > 0:
-        presets = [total_available]
-
-    if presets:
-        row = [InlineKeyboardButton(str(n), callback_data=f"qcount_{n}") for n in presets]
-        keyboard.append(row)
-        keyboard.append([InlineKeyboardButton("✍️ Custom", callback_data="qcount_custom")])
-
-    keyboard.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data="back_to_units")])
-    return keyboard
-
-
-def format_top_ranking_text(title: str, entries) -> str:
-    """Formats Top 1 to 10 ranking entries showing average, Maths, and English scores."""
-    if not isinstance(entries, list) or not entries:
-        return f"{title}\n\nNo ranking data available yet."
-
-    sorted_entries = sorted(
-        [e for e in entries if isinstance(e, dict)],
-        key=lambda x: float(x.get("average", 0)),
-        reverse=True,
-    )[:10]
-
-    lines = [title, ""]
-    for rank, item in enumerate(sorted_entries, start=1):
-        name = item.get("name", "Student")
-        sec = item.get("section", "")
-        sec_tag = f" ({sec})" if sec else ""
-        avg = item.get("average", "N/A")
-        math_score = item.get("math", "N/A")
-        eng_score = item.get("eng", "N/A")
-        lines.append(
-            f"{rank}. {name}{sec_tag}\n"
-            f"   Avg: {avg} | Maths: {math_score} | English: {eng_score}"
-        )
-    return "\n".join(lines)
-
-
-def build_review_text_from_record(record: dict) -> str:
-    """Builds review text from a stored quiz attempt record."""
-    q_count = record.get("total", 0)
-    correct_count = record.get("score", 0)
-    percent = record.get("percentage", 0)
-    subject_label = record.get("subject_label", "Subject")
-    unit_label = record.get("unit_label", "Unit")
-    date_str = record.get("date", "")
-    feedback = TEXTS["good_job"] if percent >= 75 else TEXTS["keep_trying"]
-
-    header = (
-        f"📘 {subject_label} — {unit_label}\n"
-        f"🗓 {date_str}\n\n"
-        + TEXTS["quiz_finished"].format(correct_count, q_count, percent, feedback)
-        + "\n"
-        + TEXTS["review_title"]
+def grade_inline_keyboard(prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Grade 9", callback_data=f"{prefix}:9"),
+                InlineKeyboardButton("Grade 10", callback_data=f"{prefix}:10"),
+            ],
+            [
+                InlineKeyboardButton("Grade 11", callback_data=f"{prefix}:11"),
+                InlineKeyboardButton("Grade 12", callback_data=f"{prefix}:12"),
+            ],
+        ]
     )
 
-    items = record.get("review_items", [])
-    if not isinstance(items, list) or not items:
-        return header + "\nDetailed question review not saved for this entry."
 
-    lines = [header]
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        q_txt = item.get("question", "")
-        user_opt_txt = item.get("your_choice", "No answer")
-        correct_opt_txt = item.get("correct_answer", "N/A")
-        exp_txt = item.get("explanation", "")
-        is_correct = bool(item.get("is_correct", False))
-
-        if is_correct:
-            lines.append(
-                f"\n{TEXTS['correct_label']} {q_txt}\n"
-                f"{TEXTS['your_choice']}: {user_opt_txt}\n"
-                f"💡 {exp_txt}"
-            )
-        else:
-            lines.append(
-                f"\n{TEXTS['wrong_label']} {q_txt}\n"
-                f"{TEXTS['your_choice']}: {user_opt_txt}\n"
-                f"{TEXTS['correct_answer']}: {correct_opt_txt}\n"
-                f"💡 {exp_txt}"
-            )
-    return "\n".join(lines)
-
-
-# ==========================================
-# 5. COMMANDS & MAIN MENU
-# ==========================================
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await delete_user_message(update)
-    await show_main_menu(update, context)
-
-
-async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await delete_user_message(update)
-    user = update.effective_user
-    if not is_authorized_admin(user):
-        if update.message:
-            await update.message.reply_text(TEXTS["admin_unauthorized"])
-        return
-    await show_admin_dashboard(update, context)
-
-
-async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    user_name = update.effective_user.first_name if update.effective_user else "Student"
-    keyboard = [
-        [InlineKeyboardButton(TEXTS["btn_quiz"], callback_data="menu_quiz")],
-        [InlineKeyboardButton(TEXTS["btn_result"], callback_data="menu_result")],
-        [InlineKeyboardButton(TEXTS["btn_support"], callback_data="menu_support")],
-        [InlineKeyboardButton(TEXTS["btn_about"], callback_data="menu_about")],
-    ]
-    if context.user_data.get("quiz_in_progress"):
-        keyboard.insert(0, [InlineKeyboardButton(TEXTS["btn_resume"], callback_data="resume_quiz")])
-        msg = f"{TEXTS['resume_quiz']}\n\n{TEXTS['welcome'].format(user_name)}"
-    else:
-        msg = TEXTS["welcome"].format(user_name)
-
-    await edit_or_send(update, msg, InlineKeyboardMarkup(keyboard))
-
-
-# ==========================================
-# 6. QUIZ FLOW (PRESERVED & CLEAN)
-# ==========================================
-async def open_grade_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    keyboard = [
+def stream_inline_keyboard(prefix: str, grade: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
         [
-            InlineKeyboardButton("Grade 9", callback_data="grade_9"),
-            InlineKeyboardButton("Grade 10", callback_data="grade_10"),
-        ],
-        [
-            InlineKeyboardButton("Grade 11", callback_data="grade_11"),
-            InlineKeyboardButton("Grade 12", callback_data="grade_12"),
-        ],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="main_menu")],
-    ]
-    await edit_or_send(update, TEXTS["select_grade"], InlineKeyboardMarkup(keyboard))
-
-
-async def open_stream_selection(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str):
-    context.user_data["selected_grade"] = grade
-    keyboard = [
-        [InlineKeyboardButton("🔬 Natural Science", callback_data="stream_nat")],
-        [InlineKeyboardButton("📖 Social Science", callback_data="stream_soc")],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_quiz")],
-    ]
-    await edit_or_send(update, TEXTS["select_stream"], InlineKeyboardMarkup(keyboard))
-
-
-async def open_subject_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    grade = context.user_data.get("selected_grade")
-    stream = context.user_data.get("selected_stream")
-
-    if grade in ("9", "10"):
-        subjects = GRADE_9_10_SUBJECTS
-        back_cb = "menu_quiz"
-    else:
-        subjects = NATURAL_SUBJECTS if stream == "nat" else SOCIAL_SUBJECTS
-        back_cb = f"grade_{grade}"
-
-    keyboard = [[InlineKeyboardButton(name, callback_data=f"sub_{code}")] for name, code in subjects]
-    keyboard.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)])
-    await edit_or_send(update, TEXTS["select_subject"], InlineKeyboardMarkup(keyboard))
-
-
-async def open_unit_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    grade = context.user_data.get("selected_grade")
-    stream = context.user_data.get("selected_stream")
-    sub_code = context.user_data.get("selected_sub")
-
-    back_cb = f"stream_{stream}" if grade in ("11", "12") else "menu_quiz"
-    unit_1_questions = fetch_unit_questions(grade, stream, sub_code, "unit_1")
-
-    keyboard: list[list[InlineKeyboardButton]] = []
-    if unit_1_questions:
-        keyboard.append([InlineKeyboardButton("📖 Unit 1: Sequences & Series", callback_data="unit_unit_1")])
-    else:
-        keyboard.append([InlineKeyboardButton("⏳ Unit 1 (Not released yet)", callback_data="unit_empty")])
-
-    keyboard.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)])
-    await edit_or_send(update, TEXTS["select_unit"], InlineKeyboardMarkup(keyboard))
-
-
-async def open_question_count_selection(update: Update, context: ContextTypes.DEFAULT_TYPE, unit_key: str):
-    grade = context.user_data.get("selected_grade")
-    stream = context.user_data.get("selected_stream")
-    sub_code = context.user_data.get("selected_sub")
-
-    questions = fetch_unit_questions(grade, stream, sub_code, unit_key)
-    if not questions:
-        keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="back_to_units")]]
-        await edit_or_send(update, TEXTS["coming_soon"], InlineKeyboardMarkup(keyboard))
-        return
-
-    context.user_data["selected_unit"] = unit_key
-    context.user_data["active_questions"] = questions
-    context.user_data["available_total"] = len(questions)
-
-    msg = TEXTS["available_q"].format(len(questions))
-    keyboard = build_question_count_keyboard(len(questions))
-    await edit_or_send(update, msg, InlineKeyboardMarkup(keyboard))
-
-
-async def start_quiz_session(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    requested_count: int,
-    prefix_notice: str | None = None,
-):
-    questions = context.user_data.get("active_questions", [])
-    actual_count = min(requested_count, len(questions))
-
-    context.user_data["quiz_index"] = 0
-    context.user_data["answers"] = {}
-    context.user_data["q_count"] = actual_count
-    context.user_data["quiz_in_progress"] = True
-    context.user_data.pop("waiting_for_custom_count", None)
-
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    await render_question(update, context, prefix_notice=prefix_notice)
-
-
-async def render_question(update: Update, context: ContextTypes.DEFAULT_TYPE, prefix_notice: str | None = None):
-    questions = context.user_data.get("active_questions", [])
-    idx = context.user_data.get("quiz_index", 0)
-    answers = context.user_data.get("answers", {})
-    q_count = min(context.user_data.get("q_count", len(questions)), len(questions))
-
-    if idx >= q_count:
-        context.user_data.pop("quiz_in_progress", None)
-        await render_summary(update, context)
-        return
-
-    q_data = questions[idx]
-    q_text = q_data.get("question", "")
-    options = q_data.get("options", [])
-
-    body = ""
-    if prefix_notice:
-        body += f"{prefix_notice}\n\n"
-    body += f"📍 Question {idx + 1} of {q_count}\n\n{q_text}\n\n"
-    for opt in options:
-        body += f"{opt}\n"
-
-    keyboard: list[list[InlineKeyboardButton]] = []
-    opt_row: list[InlineKeyboardButton] = []
-    for opt_idx, opt in enumerate(options):
-        letter = opt.split(")")[0].strip() if ")" in opt else str(opt_idx + 1)
-        chosen_mark = "✅ " if answers.get(idx) == opt_idx else ""
-        opt_row.append(InlineKeyboardButton(f"{chosen_mark}{letter}", callback_data=f"ans_{idx}_{opt_idx}"))
-    keyboard.append(opt_row)
-
-    nav_row: list[InlineKeyboardButton] = []
-    if idx > 0:
-        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"nav_{idx - 1}"))
-    nav_row.append(InlineKeyboardButton(TEXTS["btn_main_menu"], callback_data="main_menu"))
-    keyboard.append(nav_row)
-
-    await edit_or_send(update, body, InlineKeyboardMarkup(keyboard))
-
-
-async def render_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    questions = context.user_data.get("active_questions", [])
-    answers = context.user_data.get("answers", {})
-    q_count = min(context.user_data.get("q_count", len(questions)), len(questions))
-
-    correct_count = 0
-    review_lines = [TEXTS["review_title"]]
-    review_items = []
-
-    for idx in range(q_count):
-        q_data = questions[idx]
-        q_txt = q_data.get("question", "")
-        options = q_data.get("options", [])
-        correct_idx = q_data.get("correct", 0)
-        exp_txt = q_data.get("explanation", "")
-        user_idx = answers.get(idx)
-
-        correct_opt_txt = options[correct_idx] if 0 <= correct_idx < len(options) else "N/A"
-        user_opt_txt = options[user_idx] if isinstance(user_idx, int) and 0 <= user_idx < len(options) else "No answer"
-        is_correct = user_idx == correct_idx
-
-        review_items.append({
-            "question": q_txt,
-            "your_choice": user_opt_txt,
-            "correct_answer": correct_opt_txt,
-            "explanation": exp_txt,
-            "is_correct": is_correct,
-        })
-
-        if is_correct:
-            correct_count += 1
-            review_lines.append(
-                f"\n{TEXTS['correct_label']} {q_txt}\n"
-                f"{TEXTS['your_choice']}: {user_opt_txt}\n"
-                f"💡 {exp_txt}"
-            )
-        else:
-            review_lines.append(
-                f"\n{TEXTS['wrong_label']} {q_txt}\n"
-                f"{TEXTS['your_choice']}: {user_opt_txt}\n"
-                f"{TEXTS['correct_answer']}: {correct_opt_txt}\n"
-                f"💡 {exp_txt}"
-            )
-
-    percent = int((correct_count / q_count) * 100) if q_count > 0 else 0
-    feedback = TEXTS["good_job"] if percent >= 75 else TEXTS["keep_trying"]
-    header = TEXTS["quiz_finished"].format(correct_count, q_count, percent, feedback)
-
-    user = update.effective_user
-    if user and q_count > 0:
-        sub_code = context.user_data.get("selected_sub", "math")
-        unit_key = context.user_data.get("selected_unit", "unit_1")
-        now_dt = datetime.utcnow()
-        attempt_record = {
-            "timestamp": now_dt.isoformat(),
-            "date": now_dt.strftime("%Y-%m-%d %H:%M UTC"),
-            "grade": context.user_data.get("selected_grade", ""),
-            "stream": context.user_data.get("selected_stream", ""),
-            "subject": sub_code,
-            "subject_label": SUBJECT_NAME_MAP.get(sub_code, sub_code.upper()),
-            "unit": unit_key,
-            "unit_label": "Unit 1: Sequences & Series" if unit_key == "unit_1" else unit_key,
-            "score": correct_count,
-            "total": q_count,
-            "percentage": percent,
-            "review_items": review_items,
-        }
-        save_user_quiz_attempt(user.id, attempt_record)
-
-    full_text = f"{header}\n" + "\n".join(review_lines)
-    keyboard = [
-        [InlineKeyboardButton(TEXTS["btn_try_again"], callback_data="back_to_qcount")],
-        [InlineKeyboardButton(TEXTS["btn_main_menu"], callback_data="main_menu")],
-    ]
-    await send_long_text(update, full_text, InlineKeyboardMarkup(keyboard))
-
-
-# ==========================================
-# 7. RESULT FLOW (QUIZ HISTORY & GRADE RESULT WITH STREAM SUPPORT)
-# ==========================================
-async def open_result_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    keyboard = [
-        [InlineKeyboardButton(TEXTS["btn_quiz_history"], callback_data="res_history")],
-        [InlineKeyboardButton(TEXTS["btn_grade_result"], callback_data="res_grade_menu")],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="main_menu")],
-    ]
-    await edit_or_send(update, TEXTS["result_menu_prompt"], InlineKeyboardMarkup(keyboard))
-
-
-async def open_quiz_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if not user:
-        return
-
-    attempts = fetch_user_quiz_attempts(user.id)
-    context.user_data["cached_attempts"] = attempts
-
-    if not attempts:
-        keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_result")]]
-        await edit_or_send(update, TEXTS["no_quiz_history"], InlineKeyboardMarkup(keyboard))
-        return
-
-    total_quizzes = len(attempts)
-    avg_pct = round(sum(int(rec.get("percentage", 0)) for _, rec in attempts) / total_quizzes, 1)
-    best_pct = max(int(rec.get("percentage", 0)) for _, rec in attempts)
-
-    lines = [
-        "🕒 Quiz History",
-        f"Total Quizzes: {total_quizzes} | Average: {avg_pct}% | Best: {best_pct}%",
-        "\nTap an attempt below to view full review:",
-    ]
-
-    keyboard: list[list[InlineKeyboardButton]] = []
-    for idx, (_, rec) in enumerate(attempts[:10]):
-        subj = rec.get("subject_label", "Subject")
-        score = rec.get("score", 0)
-        total = rec.get("total", 0)
-        pct = rec.get("percentage", 0)
-        date_str = rec.get("date", "")
-        btn_label = f"{subj}: {score}/{total} ({pct}%) • {date_str}"
-        keyboard.append([InlineKeyboardButton(btn_label[:64], callback_data=f"hist_view_{idx}")])
-
-    keyboard.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_result")])
-    await edit_or_send(update, "\n".join(lines), InlineKeyboardMarkup(keyboard))
-
-
-async def open_history_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, idx: int):
-    attempts = context.user_data.get("cached_attempts")
-    if not attempts and update.effective_user:
-        attempts = fetch_user_quiz_attempts(update.effective_user.id)
-
-    if not attempts or idx < 0 or idx >= len(attempts):
-        await open_quiz_history(update, context)
-        return
-
-    _, rec = attempts[idx]
-    review_text = build_review_text_from_record(rec)
-    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="res_history")]]
-    await send_long_text(update, review_text, InlineKeyboardMarkup(keyboard))
-
-
-async def open_grade_result_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    keyboard = [
-        [InlineKeyboardButton(TEXTS["btn_top_in_all"], callback_data="res_top_all")],
-        [
-            InlineKeyboardButton("Grade 9", callback_data="res_grade_9"),
-            InlineKeyboardButton("Grade 10", callback_data="res_grade_10"),
-        ],
-        [
-            InlineKeyboardButton("Grade 11", callback_data="res_grade_11"),
-            InlineKeyboardButton("Grade 12", callback_data="res_grade_12"),
-        ],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_result")],
-    ]
-    await edit_or_send(update, TEXTS["grade_result_prompt"], InlineKeyboardMarkup(keyboard))
-
-
-async def open_top_in_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    meta = db_get("/school_results/meta") or {}
-    all_closed = bool(meta.get("all_closed", False))
-
-    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="res_grade_menu")]]
-    if not all_closed:
-        await edit_or_send(update, TEXTS["top_all_not_ready"], InlineKeyboardMarkup(keyboard))
-        return
-
-    top_all_list = db_get("/school_results/top_lists/all")
-    text = format_top_ranking_text("🏆 Top 1–10 in All (Overall)", top_all_list)
-    await edit_or_send(update, text, InlineKeyboardMarkup(keyboard))
-
-
-async def open_res_stream_selection(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str):
-    """For Grades 11 and 12 in Grade Result, asks for Natural or Social Science stream first."""
-    context.user_data["res_selected_grade"] = grade
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    keyboard = [
-        [InlineKeyboardButton("🔬 Natural Science", callback_data=f"res_st_{grade}_nat")],
-        [InlineKeyboardButton("📖 Social Science", callback_data=f"res_st_{grade}_soc")],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="res_grade_menu")],
-    ]
-    await edit_or_send(update, f"🏫 Grade {grade}\n\n{TEXTS['select_stream']}", InlineKeyboardMarkup(keyboard))
-
-
-async def open_grade_sections_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str, stream: str | None = None):
-    context.user_data["res_selected_grade"] = grade
-    if stream:
-        context.user_data["res_selected_stream"] = stream
-    else:
-        context.user_data.pop("res_selected_stream", None)
-
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    sections_data = db_get(f"/school_results/sections/grade_{grade}") or {}
-    # Also check school_sections registry so newly created sections appear even before scores are entered
-    reg_stream_key = stream if grade in ("11", "12") and stream in ("nat", "soc") else "general"
-    reg_sections_data = db_get(f"/school_sections/grade_{grade}/{reg_stream_key}") or {}
-
-    section_keys_set: set[str] = set()
-    if isinstance(reg_sections_data, dict):
-        for k in reg_sections_data.keys():
-            section_keys_set.add(str(k).upper())
-    if isinstance(sections_data, dict):
-        for k, v in sections_data.items():
-            if isinstance(v, dict):
-                v_stream = v.get("stream")
-                if grade in ("11", "12") and stream and v_stream and v_stream != "general" and v_stream != stream:
-                    continue
-            section_keys_set.add(str(k).upper())
-
-    section_keys = sorted(section_keys_set)
-    back_cb = f"res_grade_{grade}" if grade in ("11", "12") else "res_grade_menu"
-    st_tag = stream if grade in ("11", "12") and stream else "general"
-
-    keyboard: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(TEXTS["btn_top_in_grade"].format(grade), callback_data=f"res_top_grade_{grade}")]
-    ]
-
-    if section_keys:
-        row: list[InlineKeyboardButton] = []
-        for sec_code in section_keys:
-            row.append(InlineKeyboardButton(f"Section {sec_code}", callback_data=f"res_sec_{grade}_{st_tag}_{sec_code}"))
-            if len(row) == 2:
-                keyboard.append(row)
-                row = []
-        if row:
-            keyboard.append(row)
-
-    keyboard.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)])
-    st_title = f" ({'Natural Science' if stream == 'nat' else 'Social Science'})" if grade in ("11", "12") and stream else ""
-    await edit_or_send(update, f"🏫 Grade {grade}{st_title} — Select a section or view Top in Grade:", InlineKeyboardMarkup(keyboard))
-
-
-async def open_top_in_grade(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str):
-    meta = db_get("/school_results/meta") or {}
-    grades_closed = meta.get("grades_closed") or {}
-    is_closed = bool(grades_closed.get(str(grade), False))
-
-    back_cb = f"res_grade_{grade}" if grade in ("11", "12") else "res_grade_menu"
-    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)]]
-    if not is_closed:
-        await edit_or_send(update, TEXTS["top_grade_not_ready"].format(grade), InlineKeyboardMarkup(keyboard))
-        return
-
-    top_grade_list = db_get(f"/school_results/top_lists/by_grade/grade_{grade}")
-    text = format_top_ranking_text(f"🏆 Top 1–10 in Grade {grade}", top_grade_list)
-    await edit_or_send(update, text, InlineKeyboardMarkup(keyboard))
-
-
-async def open_section_options(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str, stream: str, sec_code: str):
-    context.user_data["res_selected_grade"] = grade
-    context.user_data["res_selected_stream"] = stream
-    context.user_data["res_selected_section"] = sec_code
-    clear_input_states(context)
-
-    back_cb = f"res_st_{grade}_{stream}" if grade in ("11", "12") and stream in ("nat", "soc") else f"res_grade_{grade}"
-    sec_data = db_get(f"/school_results/sections/grade_{grade}/{sec_code}")
-    if not isinstance(sec_data, dict) or not sec_data.get("released", False):
-        keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)]]
-        await edit_or_send(update, TEXTS["section_not_released"].format(sec_code), InlineKeyboardMarkup(keyboard))
-        return
-
-    keyboard = [
-        [InlineKeyboardButton(TEXTS["btn_top_in_class"].format(sec_code), callback_data=f"res_top_sec_{grade}_{stream}_{sec_code}")],
-        [
-            InlineKeyboardButton(TEXTS["btn_each_subject"], callback_data=f"res_mode_each_{grade}_{stream}_{sec_code}"),
-            InlineKeyboardButton(TEXTS["btn_all_subjects"], callback_data=f"res_mode_all_{grade}_{stream}_{sec_code}"),
-        ],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)],
-    ]
-    await edit_or_send(update, f"📌 Grade {grade} — Section {sec_code}", InlineKeyboardMarkup(keyboard))
-
-
-async def open_top_in_section(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str, stream: str, sec_code: str):
-    sec_data = db_get(f"/school_results/sections/grade_{grade}/{sec_code}") or {}
-    is_closed = bool(sec_data.get("closed", False))
-
-    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"res_sec_{grade}_{stream}_{sec_code}")]]
-    if not is_closed:
-        await edit_or_send(update, TEXTS["top_section_not_ready"].format(sec_code), InlineKeyboardMarkup(keyboard))
-        return
-
-    top_sec_list = db_get(f"/school_results/top_lists/by_section/{sec_code}")
-    text = format_top_ranking_text(f"🏆 Top 1–10 in Class ({sec_code})", top_sec_list)
-    await edit_or_send(update, text, InlineKeyboardMarkup(keyboard))
-
-
-async def open_subject_picker_for_code(update: Update, context: ContextTypes.DEFAULT_TYPE, grade: str, stream: str, sec_code: str):
-    sec_data = db_get(f"/school_results/sections/grade_{grade}/{sec_code}") or {}
-    subjects_map = sec_data.get("subjects") or {}
-    avail_codes = [k for k, v in subjects_map.items() if v] if isinstance(subjects_map, dict) else []
-
-    if not avail_codes:
-        avail_codes = [code for _, code in get_subjects_for_grade_stream(grade, stream)]
-
-    keyboard: list[list[InlineKeyboardButton]] = []
-    for code in avail_codes:
-        label = SUBJECT_NAME_MAP.get(code, code.upper())
-        keyboard.append([InlineKeyboardButton(label, callback_data=f"res_pick_sub_{grade}_{stream}_{sec_code}_{code}")])
-
-    keyboard.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"res_sec_{grade}_{stream}_{sec_code}")])
-    await edit_or_send(update, f"📘 Section {sec_code} — Select a subject:", InlineKeyboardMarkup(keyboard))
-
-
-async def prompt_4digit_code_input(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    grade: str,
-    stream: str,
-    sec_code: str,
-    mode: str,
-    subject_code: str | None = None,
-):
-    clear_input_states(context)
-    context.user_data["waiting_for_student_code"] = {
-        "grade": grade,
-        "stream": stream,
-        "section": sec_code,
-        "mode": mode,
-        "subject": subject_code,
-    }
-    back_cb = f"res_mode_each_{grade}_{stream}_{sec_code}" if mode == "each" else f"res_sec_{grade}_{stream}_{sec_code}"
-    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)]]
-    await edit_or_send(update, TEXTS["enter_4digit_code"], InlineKeyboardMarkup(keyboard))
-
-
-async def lookup_and_show_student_result(update: Update, context: ContextTypes.DEFAULT_TYPE, code_str: str):
-    ctx_info = context.user_data.get("waiting_for_student_code") or {}
-    grade = ctx_info.get("grade")
-    stream = ctx_info.get("stream", "general")
-    sec_code = ctx_info.get("section")
-    mode = ctx_info.get("mode", "all")
-    subject_code = ctx_info.get("subject")
-
-    sec_data = db_get(f"/school_results/sections/grade_{grade}/{sec_code}") or {}
-    students_map = sec_data.get("students") or {}
-    student = students_map.get(code_str) if isinstance(students_map, dict) else None
-
-    back_cb = f"res_sec_{grade}_{stream}_{sec_code}"
-    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)]]
-
-    if not isinstance(student, dict):
-        await edit_or_send(update, TEXTS["code_not_found"].format(code_str), InlineKeyboardMarkup(keyboard))
-        return
-
-    context.user_data.pop("waiting_for_student_code", None)
-    student_name = student.get("name", "Student")
-
-    if mode == "each" and subject_code:
-        subj_name = SUBJECT_NAME_MAP.get(subject_code, subject_code.upper())
-        subj_records = (student.get("subjects") or {}).get(subject_code)
-        lines = [
-            f"👤 Student: {student_name} (Code: {code_str})",
-            f"🏫 Grade {grade} • Section {sec_code} • {subj_name}",
-            "",
+            [
+                InlineKeyboardButton(
+                    "🔬 Natural Science",
+                    callback_data=f"{prefix}:{grade}:Natural Science",
+                ),
+                InlineKeyboardButton(
+                    "🌍 Social Science",
+                    callback_data=f"{prefix}:{grade}:Social Science",
+                ),
+            ]
         ]
-        if isinstance(subj_records, dict):
-            assessments = subj_records.get("assessments")
-            if isinstance(assessments, dict) and assessments:
-                for idx, (a_key, a_obj) in enumerate(assessments.items(), start=1):
-                    if isinstance(a_obj, dict):
-                        lines.append(f"{idx}. {a_obj.get('exam', a_key)}: {a_obj.get('score', 'N/A')}")
-            else:
-                exam_title = subj_records.get("exam", "Assessment")
-                score_val = subj_records.get("score", "N/A")
-                lines.append(f"• {exam_title}: {score_val}")
-        elif isinstance(subj_records, list) and subj_records:
-            for idx, entry in enumerate(subj_records, start=1):
-                if isinstance(entry, dict):
-                    lines.append(f"{idx}. {entry.get('exam', f'Assessment {idx}')}: {entry.get('score', 'N/A')}")
-                else:
-                    lines.append(f"{idx}. Score: {entry}")
-        elif subj_records is not None:
-            lines.append(f"Score: {subj_records}")
-        else:
-            lines.append("No exam entries recorded for this subject yet.")
-
-        await edit_or_send(update, "\n".join(lines), InlineKeyboardMarkup(keyboard))
-    else:
-        avg_val = student.get("average", "N/A")
-        lines = [
-            f"👤 Student: {student_name} (Code: {code_str})",
-            f"🏫 Grade {grade} • Section {sec_code} — Overall Summary",
-            "",
-            f"📊 Overall Average: {avg_val}",
-        ]
-        all_subj_scores = student.get("subjects")
-        if isinstance(all_subj_scores, dict) and all_subj_scores:
-            lines.append("\nSubject Breakdown:")
-            for s_code, s_val in all_subj_scores.items():
-                s_label = SUBJECT_NAME_MAP.get(s_code, s_code.upper())
-                if isinstance(s_val, dict):
-                    assessments = s_val.get("assessments")
-                    if isinstance(assessments, dict) and assessments:
-                        parts_str = ", ".join(
-                            f"{a_obj.get('exam', k)}: {a_obj.get('score')}"
-                            for k, a_obj in assessments.items()
-                            if isinstance(a_obj, dict)
-                        )
-                        lines.append(f"• {s_label}: {parts_str}")
-                    else:
-                        sc = s_val.get("score", "N/A")
-                        ex = s_val.get("exam", "")
-                        ex_tag = f" [{ex}]" if ex else ""
-                        lines.append(f"• {s_label}{ex_tag}: {sc}")
-                else:
-                    lines.append(f"• {s_label}: {s_val}")
-
-        await edit_or_send(update, "\n".join(lines), InlineKeyboardMarkup(keyboard))
-
-
-# ==========================================
-# 8. ABOUT US (FEEDBACK) & SUPPORT (WITH ADMIN REPLY)
-# ==========================================
-async def open_about_us(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    keyboard = [
-        [InlineKeyboardButton(TEXTS["btn_feedback"], callback_data="about_feedback")],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="main_menu")],
-    ]
-    await edit_or_send(update, TEXTS["about_text"], InlineKeyboardMarkup(keyboard))
-
-
-async def prompt_feedback_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    context.user_data["waiting_for_feedback"] = True
-    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_about")]]
-    await edit_or_send(update, TEXTS["feedback_prompt"], InlineKeyboardMarkup(keyboard))
-
-
-async def open_support_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    keyboard = [
-        [InlineKeyboardButton(TEXTS["btn_ask_support"], callback_data="support_ask")],
-        [InlineKeyboardButton(TEXTS["btn_direct_contact"], url=f"https://t.me/{ADMIN_USERNAME}")],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="main_menu")],
-    ]
-    await edit_or_send(update, TEXTS["support_text"], InlineKeyboardMarkup(keyboard))
-
-
-async def prompt_support_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    context.user_data["waiting_for_support"] = True
-    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_support")]]
-    await edit_or_send(update, TEXTS["support_prompt"], InlineKeyboardMarkup(keyboard))
-
-
-async def forward_feedback_to_admin_chat(update: Update, context: ContextTypes.DEFAULT_TYPE, msg_text: str):
-    """Sends feedback (username + message) to ADMIN_CHAT_ID only."""
-    user = update.effective_user
-    username_str = f"@{user.username}" if (user and user.username) else (user.first_name if user else "Unknown")
-
-    if ADMIN_CHAT_ID:
-        outbound = (
-            f"📝 New Feedback\n"
-            f"User: {username_str}\n\n"
-            f"{msg_text}"
-        )
-        try:
-            await context.bot.send_message(chat_id=int(ADMIN_CHAT_ID), text=outbound)
-            reply_msg = TEXTS["feedback_sent"]
-        except Exception as e:
-            print(f"[Feedback Send Error] {e}")
-            reply_msg = TEXTS["admin_chat_missing"]
-    else:
-        reply_msg = TEXTS["admin_chat_missing"]
-
-    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_about")]]
-    await edit_or_send(update, reply_msg, InlineKeyboardMarkup(keyboard))
-
-
-async def forward_support_to_admin_chat(update: Update, context: ContextTypes.DEFAULT_TYPE, msg_text: str):
-    """Sends support ticket (name, username, message) to ADMIN_CHAT_ID and maps message_id for direct admin reply."""
-    user = update.effective_user
-    if not user:
-        return
-
-    full_name = user.full_name or user.first_name or "Student"
-    username_str = f"@{user.username}" if user.username else "No username"
-
-    if ADMIN_CHAT_ID:
-        outbound = (
-            f"🆘 Support Request\n"
-            f"Name: {full_name}\n"
-            f"Username: {username_str}\n\n"
-            f"Message:\n{msg_text}\n\n"
-            f"↩️ Reply directly to this message to answer the student."
-        )
-        try:
-            sent_to_group = await context.bot.send_message(chat_id=int(ADMIN_CHAT_ID), text=outbound)
-            db_put(
-                f"/support_tickets/{sent_to_group.message_id}",
-                {
-                    "user_id": user.id,
-                    "name": full_name,
-                    "username": username_str,
-                    "timestamp": datetime.utcnow().isoformat(),
-                },
-            )
-            reply_msg = TEXTS["support_sent"]
-        except Exception as e:
-            print(f"[Support Send Error] {e}")
-            reply_msg = TEXTS["admin_chat_missing"]
-    else:
-        reply_msg = TEXTS["admin_chat_missing"]
-
-    keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_support")]]
-    await edit_or_send(update, reply_msg, InlineKeyboardMarkup(keyboard))
-
-
-async def handle_admin_group_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Forwards admin replies in ADMIN_CHAT_ID back to the student who submitted the support request."""
-    message = update.message
-    if not message or not message.reply_to_message or not ADMIN_CHAT_ID:
-        return
-
-    if str(message.chat_id) != str(ADMIN_CHAT_ID):
-        return
-
-    replied_msg_id = message.reply_to_message.message_id
-    ticket = db_get(f"/support_tickets/{replied_msg_id}")
-    if not isinstance(ticket, dict) or not ticket.get("user_id"):
-        return
-
-    target_user_id = int(ticket["user_id"])
-    reply_body = message.text or message.caption or ""
-    if not reply_body.strip():
-        return
-
-    student_notice = f"💬 Support Reply:\n\n{reply_body}"
-    try:
-        await context.bot.send_message(chat_id=target_user_id, text=student_notice)
-        await message.reply_text("✅ Reply delivered to the student.")
-    except Exception as e:
-        print(f"[Support Reply Delivery Error] {e}")
-        await message.reply_text("⚠️ Could not deliver reply to the student (they may have blocked the bot).")
-
-
-# ==========================================
-# 9. ADMIN DASHBOARD, MANAGE SECTION & MANAGE RESULT
-# ==========================================
-async def show_admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    keyboard = [
-        [
-            InlineKeyboardButton(TEXTS["btn_adm_result"], callback_data="adm_result"),
-            InlineKeyboardButton(TEXTS["btn_adm_section"], callback_data="adm_section"),
-        ],
-        [
-            InlineKeyboardButton(TEXTS["btn_adm_quiz"], callback_data="adm_quiz"),
-            InlineKeyboardButton(TEXTS["btn_adm_code"], callback_data="adm_code"),
-        ],
-        [InlineKeyboardButton(TEXTS["btn_adm_admin"], callback_data="adm_admin")],
-        [InlineKeyboardButton(TEXTS["btn_main_menu"], callback_data="main_menu")],
-    ]
-    await edit_or_send(update, TEXTS["admin_menu_title"], InlineKeyboardMarkup(keyboard))
-
-
-async def open_manage_section_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    keyboard = [
-        [
-            InlineKeyboardButton(TEXTS["btn_add_section"], callback_data="adm_sec_add"),
-            InlineKeyboardButton(TEXTS["btn_add_students"], callback_data="adm_stu_add"),
-        ],
-        [
-            InlineKeyboardButton(TEXTS["btn_edit_section"], callback_data="adm_sec_edit"),
-            InlineKeyboardButton(TEXTS["btn_edit_student"], callback_data="adm_stu_edit"),
-        ],
-        [
-            InlineKeyboardButton(TEXTS["btn_view_roster"], callback_data="adm_stu_view"),
-            InlineKeyboardButton(TEXTS["btn_delete_all_roster"], callback_data="adm_roster_del_menu"),
-        ],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_home")],
-    ]
-    await edit_or_send(update, TEXTS["adm_sec_title"], InlineKeyboardMarkup(keyboard))
-
-
-async def open_manage_result_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    clear_input_states(context)
-    if update.effective_chat:
-        await cleanup_prompt_message(context, update.effective_chat.id)
-
-    keyboard = [
-        [
-            InlineKeyboardButton(TEXTS["btn_add_result"], callback_data="adm_res_add"),
-            InlineKeyboardButton(TEXTS["btn_edit_result"], callback_data="adm_res_edit"),
-        ],
-        [
-            InlineKeyboardButton(TEXTS["btn_release_close"], callback_data="adm_res_status"),
-            InlineKeyboardButton(TEXTS["btn_delete_all_results"], callback_data="adm_res_delall_menu"),
-        ],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_home")],
-    ]
-    await edit_or_send(update, TEXTS["adm_res_title"], InlineKeyboardMarkup(keyboard))
-
-
-def build_adm_grade_keyboard(prefix: str, back_cb: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Grade 9", callback_data=f"{prefix}_9"),
-            InlineKeyboardButton("Grade 10", callback_data=f"{prefix}_10"),
-        ],
-        [
-            InlineKeyboardButton("Grade 11", callback_data=f"{prefix}_11"),
-            InlineKeyboardButton("Grade 12", callback_data=f"{prefix}_12"),
-        ],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)],
-    ])
-
-
-def build_adm_stream_keyboard(prefix: str, grade: str, back_cb: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔬 Natural Science", callback_data=f"{prefix}_{grade}_nat")],
-        [InlineKeyboardButton("📖 Social Science", callback_data=f"{prefix}_{grade}_soc")],
-        [InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)],
-    ])
-
-
-def stream_display_label(grade: str, stream: str | None) -> str:
-    if grade in ("11", "12"):
-        return "Natural Science" if stream == "nat" else "Social Science"
-    return "General"
-
-
-def get_subjects_for_grade_stream(grade: str, stream: str | None) -> list[tuple[str, str]]:
-    if grade in ("9", "10"):
-        return GRADE_9_10_SUBJECTS
-    return NATURAL_SUBJECTS if stream == "nat" else SOCIAL_SUBJECTS
-
-
-async def show_adm_section_picker(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    action_prefix: str,
-    grade: str,
-    stream: str | None,
-    back_cb: str,
-    prompt_title: str,
-):
-    """Lists registered sections for (grade, stream) in CAPITAL letters."""
-    path = get_section_db_path(grade, stream)
-    sections_data = db_get(path) or {}
-    sec_keys = sorted(sections_data.keys()) if isinstance(sections_data, dict) else []
-
-    if not sec_keys:
-        keyboard = [
-            [InlineKeyboardButton(TEXTS["btn_add_section"], callback_data="adm_sec_add")],
-            [InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)],
-        ]
-        await edit_or_send(
-            update,
-            f"⚠️ No sections registered yet for Grade {grade} ({stream_display_label(grade, stream)}).\n\nPlease add a section first.",
-            InlineKeyboardMarkup(keyboard),
-        )
-        return
-
-    st_tag = stream if grade in ("11", "12") else "general"
-    keyboard: list[list[InlineKeyboardButton]] = []
-    row: list[InlineKeyboardButton] = []
-    for sec_code in sec_keys:
-        sec_obj = sections_data.get(sec_code) if isinstance(sections_data.get(sec_code), dict) else {}
-        stu_count = len(sec_obj.get("students") or {}) if isinstance(sec_obj.get("students"), dict) else 0
-        btn_txt = f"Section {sec_code.upper()} ({stu_count})"
-        row.append(InlineKeyboardButton(btn_txt, callback_data=f"{action_prefix}_{grade}_{st_tag}_{sec_code.upper()}"))
-        if len(row) == 2:
-            keyboard.append(row)
-            row = []
-    if row:
-        keyboard.append(row)
-
-    keyboard.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)])
-    await edit_or_send(update, prompt_title, InlineKeyboardMarkup(keyboard))
-
-
-async def register_students_into_section(
-    grade: str,
-    stream: str | None,
-    section_code: str,
-    parsed_students: list[dict],
-) -> tuple[list[dict], list[dict]]:
-    """
-    Registers new students into the section with unique 4-digit codes.
-    Skips duplicates already registered in the same section.
-    Returns (newly_added_list, skipped_existing_list).
-    """
-    sec_path = get_section_db_path(grade, stream, section_code)
-    sec_obj = db_get(sec_path) or {}
-    existing_students = sec_obj.get("students") if isinstance(sec_obj.get("students"), dict) else {}
-
-    existing_by_name: dict[str, str] = {}
-    for code_key, stu_val in existing_students.items():
-        if isinstance(stu_val, dict):
-            existing_by_name[normalize_student_name(stu_val.get("name", ""))] = str(code_key)
-
-    used_codes = collect_all_used_codes()
-    newly_added: list[dict] = []
-    skipped_existing: list[dict] = []
-    updates_map: dict[str, dict] = {}
-
-    for item in parsed_students:
-        norm_name = normalize_student_name(item.get("name", ""))
-        sex_val = normalize_sex(item.get("sex"))
-        if not norm_name:
-            continue
-
-        if norm_name in existing_by_name:
-            skipped_existing.append({"name": norm_name, "code": existing_by_name[norm_name]})
-            continue
-
-        new_code = generate_unique_4digit_code(used_codes)
-        existing_by_name[norm_name] = new_code
-        record = {
-            "name": norm_name,
-            "sex": sex_val,
-            "code": new_code,
-            "created_at": datetime.utcnow().isoformat(),
-        }
-        updates_map[new_code] = record
-        newly_added.append(record)
-
-    if updates_map:
-        db_patch(f"{sec_path}/students", updates_map)
-
-    return newly_added, skipped_existing
-
-
-def format_roster_lines(grade: str, stream: str | None, section_code: str, students_list: list[dict], title_prefix: str) -> str:
-    st_label = f" ({stream_display_label(grade, stream)})" if grade in ("11", "12") else ""
-    header = f"{title_prefix}\n🏫 Grade {grade}{st_label} — Section {section_code.upper()}\nTotal: {len(students_list)}\n"
-    if not students_list:
-        return header + "\nNo students registered yet."
-
-    sorted_list = sorted(students_list, key=lambda x: normalize_student_name(x.get("name", "")))
-    lines = [header]
-    for idx, stu in enumerate(sorted_list, start=1):
-        name = normalize_student_name(stu.get("name", ""))
-        sex = normalize_sex(stu.get("sex"))
-        code = stu.get("code", "----")
-        sex_tag = f" [{sex}]" if sex else ""
-        lines.append(f"{idx}. {name}{sex_tag} — 🔑 {code}")
-    return "\n".join(lines)
-
-
-def ensure_result_section_initialized(grade: str, stream: str | None, sec_code: str) -> dict:
-    """Ensures /school_results/sections/grade_{g}/{sec_code} exists and syncs registered students' names/codes."""
-    res_path = get_result_section_db_path(grade, sec_code)
-    res_sec = db_get(res_path)
-    if not isinstance(res_sec, dict):
-        res_sec = {
-            "grade": grade,
-            "stream": stream or "general",
-            "section": sec_code.upper(),
-            "released": False,
-            "closed": False,
-            "students": {},
-            "subjects": {},
-        }
-        db_put(res_path, res_sec)
-
-    sec_roster = db_get(get_section_db_path(grade, stream, sec_code)) or {}
-    roster_students = sec_roster.get("students") if isinstance(sec_roster.get("students"), dict) else {}
-    res_students = res_sec.get("students") if isinstance(res_sec.get("students"), dict) else {}
-
-    student_updates: dict[str, dict] = {}
-    for code_k, stu_v in roster_students.items():
-        if not isinstance(stu_v, dict):
-            continue
-        code_str = str(code_k)
-        existing_res_stu = res_students.get(code_str) if isinstance(res_students.get(code_str), dict) else {}
-        merged_stu = dict(existing_res_stu)
-        merged_stu["name"] = normalize_student_name(stu_v.get("name", ""))
-        merged_stu["code"] = code_str
-        student_updates[code_str] = merged_stu
-
-    if student_updates:
-        db_patch(f"{res_path}/students", student_updates)
-        res_students.update(student_updates)
-
-    res_sec["students"] = res_students
-    return res_sec
-
-
-def apply_roster_file_to_section(
-    grade: str,
-    stream: str | None,
-    sec_code: str,
-    parsed_roster: dict[str, dict],
-) -> str:
-    """
-    Matches parsed roster scores against registered students in the section.
-    Reports unregistered names and registered students missing from the roster without guessing scores.
-    """
-    sec_roster = db_get(get_section_db_path(grade, stream, sec_code)) or {}
-    registered_students = sec_roster.get("students") if isinstance(sec_roster.get("students"), dict) else {}
-    if not registered_students:
-        return f"⚠️ No students are registered in Grade {grade} Section {sec_code} yet. Register students in Manage Section first."
-
-    res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-    res_students = res_sec.get("students") if isinstance(res_sec.get("students"), dict) else {}
-    res_subjects = res_sec.get("subjects") if isinstance(res_sec.get("subjects"), dict) else {}
-
-    matched_codes: set[str] = set()
-    unregistered_in_file: list[str] = []
-    matched_count = 0
-
-    for file_name_raw, data_obj in parsed_roster.items():
-        matched_code, _ = match_student_in_section(file_name_raw, registered_students)
-        if not matched_code:
-            unregistered_in_file.append(file_name_raw)
-            continue
-
-        matched_count += 1
-        matched_codes.add(matched_code)
-        stu_record = dict(res_students.get(matched_code) if isinstance(res_students.get(matched_code), dict) else {})
-        stu_record["name"] = normalize_student_name(registered_students[matched_code].get("name", file_name_raw))
-        stu_record["code"] = matched_code
-
-        existing_subjs = dict(stu_record.get("subjects") if isinstance(stu_record.get("subjects"), dict) else {})
-        for s_code, s_score in (data_obj.get("subjects") or {}).items():
-            prev_sub = existing_subjs.get(s_code)
-            if isinstance(prev_sub, dict) and isinstance(prev_sub.get("assessments"), dict):
-                prev_sub["score"] = s_score
-                existing_subjs[s_code] = prev_sub
-            else:
-                existing_subjs[s_code] = {"score": s_score, "exam": "Roster"}
-            res_subjects[s_code] = True
-
-        stu_record["subjects"] = existing_subjs
-        if data_obj.get("average") is not None:
-            stu_record["average"] = round(float(data_obj["average"]), 2)
-        else:
-            recompute_student_average_from_subjects(stu_record)
-
-        res_students[matched_code] = stu_record
-
-    missing_from_file: list[str] = []
-    for code_k, stu_v in registered_students.items():
-        if str(code_k) not in matched_codes and isinstance(stu_v, dict):
-            missing_from_file.append(f"{stu_v.get('name')} ({code_k})")
-
-    res_path = get_result_section_db_path(grade, sec_code)
-    db_patch(res_path, {"students": res_students, "subjects": res_subjects})
-
-    lines = [
-        f"✅ Roster Processed — Grade {grade} Section {sec_code}",
-        f"• Matched & Updated: {matched_count} student(s)",
-    ]
-    if unregistered_in_file:
-        lines.append(f"\n⚠️ Not Registered in Section {sec_code} ({len(unregistered_in_file)}):")
-        for nm in unregistered_in_file[:20]:
-            lines.append(f"  - {nm}")
-    if missing_from_file:
-        lines.append(f"\n⏳ Registered in Section {sec_code} but Missing Score in File ({len(missing_from_file)}):")
-        for item in missing_from_file[:20]:
-            lines.append(f"  - {item}")
-
-    return "\n".join(lines)
-
-
-def _slugify_exam_key(title: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9]+", "_", (title or "").strip().lower()).strip("_")
-    return slug or "exam"
-
-
-def apply_parsed_subject_file_with_titles(
-    grade: str,
-    stream: str | None,
-    sec_code: str,
-    sub_code: str,
-    parsed_payload: dict,
-    ordered_titles: list[str],
-) -> str:
-    """
-    Saves each ordered mark column under the given exam title for matched students,
-    syncs subject/overall scores without guessing marks, and reports mismatches/missing students.
-    """
-    sec_roster = db_get(get_section_db_path(grade, stream, sec_code)) or {}
-    registered_students = sec_roster.get("students") if isinstance(sec_roster.get("students"), dict) else {}
-    if not registered_students:
-        return f"⚠️ No students are registered in Grade {grade} Section {sec_code} yet."
-
-    res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-    res_students = res_sec.get("students") if isinstance(res_sec.get("students"), dict) else {}
-
-    columns_meta = parsed_payload.get("columns") or []
-    student_rows = parsed_payload.get("student_rows") or []
-
-    # Map column index -> exam title
-    col_to_title: dict[int, str] = {}
-    for idx, c_meta in enumerate(columns_meta):
-        c_idx = c_meta["col_idx"]
-        if idx < len(ordered_titles) and ordered_titles[idx].strip():
-            col_to_title[c_idx] = ordered_titles[idx].strip()
-        else:
-            col_to_title[c_idx] = c_meta["header_label"]
-
-    # Record exam titles catalog at section subject level for inline keyboard selection in Edit Result
-    res_path = get_result_section_db_path(grade, sec_code)
-    existing_sub_meta = db_get(f"{res_path}/subject_exams/{sub_code}")
-    exam_catalog: dict[str, dict] = dict(existing_sub_meta) if isinstance(existing_sub_meta, dict) else {}
-    for _, t_label in col_to_title.items():
-        t_key = _slugify_exam_key(t_label)
-        exam_catalog[t_key] = {"title": t_label}
-    db_patch(f"{res_path}/subject_exams/{sub_code}", exam_catalog)
-    db_patch(f"{res_path}/subjects", {sub_code: True})
-
-    matched_codes: set[str] = set()
-    unregistered_names: list[str] = []
-    matched_count = 0
-
-    for s_row in student_rows:
-        raw_nm = s_row["name"]
-        marks_map = s_row["marks"]
-        matched_code, _ = match_student_in_section(raw_nm, registered_students)
-        if not matched_code:
-            unregistered_names.append(raw_nm)
-            continue
-
-        matched_count += 1
-        matched_codes.add(matched_code)
-        stu_rec = dict(res_students.get(matched_code) if isinstance(res_students.get(matched_code), dict) else {})
-        stu_rec["name"] = normalize_student_name(registered_students[matched_code].get("name", raw_nm))
-        stu_rec["code"] = matched_code
-
-        subjs = dict(stu_rec.get("subjects") if isinstance(stu_rec.get("subjects"), dict) else {})
-        cur_sub = dict(subjs.get(sub_code)) if isinstance(subjs.get(sub_code), dict) else {}
-        assessments = dict(cur_sub.get("assessments")) if isinstance(cur_sub.get("assessments"), dict) else {}
-
-        for c_idx, sc_val in marks_map.items():
-            t_label = col_to_title.get(c_idx, f"Exam {c_idx}")
-            t_key = _slugify_exam_key(t_label)
-            assessments[t_key] = {"exam": t_label, "score": sc_val}
-
-        cur_sub["assessments"] = assessments
-        # Keep latest/primary score synced cleanly
-        ordered_vals = [float(a["score"]) for a in assessments.values() if isinstance(a, dict) and isinstance(a.get("score"), (int, float))]
-        if ordered_vals:
-            cur_sub["score"] = round(sum(ordered_vals), 2)
-            cur_sub["exam"] = ", ".join(t_label for t_label in col_to_title.values())
-
-        subjs[sub_code] = cur_sub
-        stu_rec["subjects"] = subjs
-        recompute_student_average_from_subjects(stu_rec)
-        res_students[matched_code] = stu_rec
-
-    missing_students: list[str] = []
-    for code_k, stu_v in registered_students.items():
-        if str(code_k) not in matched_codes and isinstance(stu_v, dict):
-            missing_students.append(f"{stu_v.get('name')} ({code_k})")
-
-    db_patch(f"{res_path}/students", res_students)
-
-    s_label = SUBJECT_NAME_MAP.get(sub_code, sub_code.upper())
-    titles_summary = ", ".join(t_label for t_label in col_to_title.values())
-    lines = [
-        f"✅ {s_label} Scores Saved — Grade {grade} Section {sec_code}",
-        f"• Titles: {titles_summary}",
-        f"• Matched & Updated: {matched_count} student(s)",
-    ]
-    if unregistered_names:
-        lines.append(f"\n⚠️ Not Registered in Section {sec_code} ({len(unregistered_names)}):")
-        for nm in unregistered_names[:20]:
-            lines.append(f"  - {nm}")
-    if missing_students:
-        lines.append(f"\n⏳ Registered in Section {sec_code} but Missing in File ({len(missing_students)}):")
-        for item in missing_students[:20]:
-            lines.append(f"  - {item}")
-
-    return "\n".join(lines)
-
-
-def _format_columns_prompt(parsed_payload: dict, sub_code: str) -> str:
-    s_label = SUBJECT_NAME_MAP.get(sub_code, sub_code.upper())
-    cols = parsed_payload.get("columns") or []
-    lines = [
-        f"📊 Detected {len(cols)} mark column(s) in {s_label} file:\n",
-    ]
-    for c in cols:
-        samples_str = ", ".join(str(x) for x in c.get("sample_values", []))
-        lines.append(f"{c['order']}. Column [{c['header_label']}] — e.g. {samples_str}")
-    lines.append(
-        "\n✍️ Required: Enter the exam titles IN ORDER (separated by commas or new lines).\n"
-        "Example: Test 1, Mid Exam, Final"
     )
-    return "\n".join(lines)
 
 
-# ==========================================
-# 10. CALLBACK ROUTER
-# ==========================================
-async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query:
+# ---------------------------------------------------------
+# 6. START & MAIN MENU HANDLERS
+# ---------------------------------------------------------
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    register_user_activity(user)
+    context.user_data.clear()
+
+    role_rec = get_admin_role_record(user.id)
+    role_badge = ""
+    if role_rec:
+        role_badge = f"\n🔑 ደረጃ: *{role_rec.get('role', '').upper()}*"
+
+    text = (
+        f"👋 እንኳን ወደ *FAF Quiz & Academic Portal* በደህና መጡ፣ *{user.first_name}*!{role_badge}\n\n"
+        "ከታች ካሉት አማራጮች የሚፈልጉትን ይምረጡ፦\n"
+        "• *📝 Quiz*: የ9–12ኛ ክፍል ጥያቄዎችን መለማመድ\n"
+        "• *📊 Result*: የQuiz ታሪክ ወይም በ4-digit code የክፍል ውጤት ማየት"
+    )
+    await update.message.reply_text(
+        text, parse_mode="Markdown", reply_markup=main_menu_keyboard(user.id)
+    )
+
+
+async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    register_user_activity(user)
+    msg = (update.message.text or "").strip()
+    state = context.user_data.get("state")
+
+    # Top-level buttons
+    if msg == "📝 Quiz":
+        context.user_data.clear()
+        await update.message.reply_text(
+            "📚 *Quiz* ለመጀመር ክፍል ይምረጡ፦",
+            parse_mode="Markdown",
+            reply_markup=grade_inline_keyboard("qz_grade"),
+        )
         return
-    data = query.data
 
-    # --- Main Menu & Quiz Controls ---
-    if data == "main_menu":
-        if context.user_data.get("quiz_in_progress"):
-            keyboard = [
-                [InlineKeyboardButton(TEXTS["btn_minimize"], callback_data="quiz_min")],
-                [InlineKeyboardButton(TEXTS["btn_cancel"], callback_data="quiz_cancel")],
-            ]
-            await edit_or_send(update, TEXTS["quit_confirm"], InlineKeyboardMarkup(keyboard))
-            return
-        await show_main_menu(update, context)
-
-    elif data == "quiz_min":
-        await show_main_menu(update, context)
-
-    elif data == "quiz_cancel":
-        context.user_data.pop("quiz_in_progress", None)
-        context.user_data.pop("answers", None)
-        context.user_data.pop("quiz_index", None)
-        await show_main_menu(update, context)
-
-    elif data == "resume_quiz":
-        await render_question(update, context)
-
-    # --- Quiz Flow ---
-    elif data == "menu_quiz":
-        await open_grade_selection(update, context)
-
-    elif data.startswith("grade_"):
-        grade = data.split("_")[1]
-        context.user_data["selected_grade"] = grade
-        if grade in ("11", "12"):
-            await open_stream_selection(update, context, grade)
-        else:
-            context.user_data.pop("selected_stream", None)
-            await open_subject_selection(update, context)
-
-    elif data.startswith("stream_"):
-        stream = data.split("_")[1]
-        context.user_data["selected_stream"] = stream
-        await open_subject_selection(update, context)
-
-    elif data.startswith("sub_"):
-        sub_code = data.split("_", 1)[1]
-        context.user_data["selected_sub"] = sub_code
-        await open_unit_selection(update, context)
-
-    elif data == "back_to_units":
-        clear_input_states(context)
-        if update.effective_chat:
-            await cleanup_prompt_message(context, update.effective_chat.id)
-        await open_unit_selection(update, context)
-
-    elif data == "back_to_qcount":
-        unit_key = context.user_data.get("selected_unit", "unit_1")
-        await open_question_count_selection(update, context, unit_key)
-
-    elif data == "unit_empty":
-        keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="back_to_units")]]
-        await edit_or_send(update, TEXTS["coming_soon"], InlineKeyboardMarkup(keyboard))
-
-    elif data.startswith("unit_"):
-        unit_key = data.split("_", 1)[1]
-        await open_question_count_selection(update, context, unit_key)
-
-    elif data == "qcount_custom":
-        clear_input_states(context)
-        context.user_data["waiting_for_custom_count"] = True
-        total_available = context.user_data.get("available_total", 0)
-        keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="back_to_qcount")]]
-        await edit_or_send(update, TEXTS["custom_prompt"].format(total_available), InlineKeyboardMarkup(keyboard))
-
-    elif data.startswith("qcount_"):
-        count_val = int(data.split("_")[1])
-        await start_quiz_session(update, context, count_val)
-
-    elif data.startswith("ans_"):
-        parts = data.split("_")
-        q_idx = int(parts[1])
-        ans_idx = int(parts[2])
-        answers = context.user_data.get("answers", {})
-        answers[q_idx] = ans_idx
-        context.user_data["answers"] = answers
-        context.user_data["quiz_index"] = q_idx + 1
-        await render_question(update, context)
-
-    elif data.startswith("nav_"):
-        target_idx = int(data.split("_")[1])
-        context.user_data["quiz_index"] = target_idx
-        await render_question(update, context)
-
-    # --- Result Flow (with Stream for 11 & 12) ---
-    elif data == "menu_result":
-        await open_result_menu(update, context)
-
-    elif data == "res_history":
-        await open_quiz_history(update, context)
-
-    elif data.startswith("hist_view_"):
-        idx = int(data.split("_")[2])
-        await open_history_detail(update, context, idx)
-
-    elif data == "res_grade_menu":
-        await open_grade_result_menu(update, context)
-
-    elif data == "res_top_all":
-        await open_top_in_all(update, context)
-
-    elif data.startswith("res_grade_"):
-        grade = data.split("_")[2]
-        if grade in ("11", "12"):
-            await open_res_stream_selection(update, context, grade)
-        else:
-            await open_grade_sections_menu(update, context, grade, stream=None)
-
-    elif data.startswith("res_st_"):
-        parts = data.split("_")
-        grade, stream = parts[2], parts[3]
-        await open_grade_sections_menu(update, context, grade, stream=stream)
-
-    elif data.startswith("res_top_grade_"):
-        grade = data.split("_")[3]
-        await open_top_in_grade(update, context, grade)
-
-    elif data.startswith("res_sec_"):
-        parts = data.split("_")
-        grade, stream, sec_code = parts[2], parts[3], parts[4]
-        await open_section_options(update, context, grade, stream, sec_code)
-
-    elif data.startswith("res_top_sec_"):
-        parts = data.split("_")
-        grade, stream, sec_code = parts[3], parts[4], parts[5]
-        await open_top_in_section(update, context, grade, stream, sec_code)
-
-    elif data.startswith("res_mode_each_"):
-        parts = data.split("_")
-        grade, stream, sec_code = parts[3], parts[4], parts[5]
-        await open_subject_picker_for_code(update, context, grade, stream, sec_code)
-
-    elif data.startswith("res_mode_all_"):
-        parts = data.split("_")
-        grade, stream, sec_code = parts[3], parts[4], parts[5]
-        await prompt_4digit_code_input(update, context, grade, stream, sec_code, mode="all")
-
-    elif data.startswith("res_pick_sub_"):
-        parts = data.split("_")
-        grade, stream, sec_code, sub_code = parts[3], parts[4], parts[5], parts[6]
-        await prompt_4digit_code_input(update, context, grade, stream, sec_code, mode="each", subject_code=sub_code)
-
-    # --- About Us & Feedback ---
-    elif data == "menu_about":
-        await open_about_us(update, context)
-
-    elif data == "about_feedback":
-        await prompt_feedback_input(update, context)
-
-    # --- Support ---
-    elif data == "menu_support":
-        await open_support_menu(update, context)
-
-    elif data == "support_ask":
-        await prompt_support_input(update, context)
-
-    # ==========================================
-    # ADMIN DASHBOARD, MANAGE SECTION & MANAGE RESULT
-    # ==========================================
-    elif data.startswith("adm_"):
-        if not is_authorized_admin(update.effective_user):
-            await query.answer(TEXTS["admin_unauthorized"], show_alert=True)
-            return
-
-        if data == "adm_home":
-            await show_admin_dashboard(update, context)
-
-        elif data in ("adm_quiz", "adm_code", "adm_admin"):
-            keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_home")]]
-            await edit_or_send(update, TEXTS["adm_module_soon"], InlineKeyboardMarkup(keyboard))
-
-        # --- MANAGE SECTION ---
-        elif data == "adm_section":
-            await open_manage_section_menu(update, context)
-
-        elif data == "adm_sec_add":
-            clear_input_states(context)
-            await edit_or_send(
-                update,
-                "➕ Add Section\n\nSelect Grade:",
-                build_adm_grade_keyboard("adm_secadd_g", "adm_section"),
-            )
-
-        elif data.startswith("adm_secadd_g_"):
-            grade = data.split("_")[3]
-            if grade in ("11", "12"):
-                await edit_or_send(
-                    update,
-                    f"➕ Add Section (Grade {grade})\n\nSelect Stream:",
-                    build_adm_stream_keyboard("adm_secadd_st", grade, "adm_sec_add"),
-                )
-            else:
-                clear_input_states(context)
-                context.user_data["adm_state"] = {
-                    "action": "add_section_label",
-                    "grade": grade,
-                    "stream": "general",
-                }
-                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_sec_add")]]
-                await edit_or_send(
-                    update,
-                    f"➕ Add Section — Grade {grade}\n\n✍️ Enter section letter/label (e.g., A, B, C — lowercase will automatically be saved in CAPITAL):",
-                    InlineKeyboardMarkup(kb),
-                )
-
-        elif data.startswith("adm_secadd_st_"):
-            parts = data.split("_")
-            grade, stream = parts[3], parts[4]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "add_section_label",
-                "grade": grade,
-                "stream": stream,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_secadd_g_{grade}")]]
-            await edit_or_send(
-                update,
-                f"➕ Add Section — Grade {grade} ({stream_display_label(grade, stream)})\n\n✍️ Enter section letter/label (e.g., A, B, C — will be displayed in CAPITAL):",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data == "adm_stu_add":
-            clear_input_states(context)
-            await edit_or_send(
-                update,
-                "➕ Add Students\n\nSelect Grade:",
-                build_adm_grade_keyboard("adm_stuadd_g", "adm_section"),
-            )
-
-        elif data.startswith("adm_stuadd_g_"):
-            grade = data.split("_")[3]
-            if grade in ("11", "12"):
-                await edit_or_send(
-                    update,
-                    f"➕ Add Students (Grade {grade})\n\nSelect Stream:",
-                    build_adm_stream_keyboard("adm_stuadd_st", grade, "adm_stu_add"),
-                )
-            else:
-                await show_adm_section_picker(
-                    update,
-                    context,
-                    action_prefix="adm_stuadd_sec",
-                    grade=grade,
-                    stream="general",
-                    back_cb="adm_stu_add",
-                    prompt_title=f"➕ Add Students — Grade {grade}\n\nSelect Section:",
-                )
-
-        elif data.startswith("adm_stuadd_st_"):
-            parts = data.split("_")
-            grade, stream = parts[3], parts[4]
-            await show_adm_section_picker(
-                update,
-                context,
-                action_prefix="adm_stuadd_sec",
-                grade=grade,
-                stream=stream,
-                back_cb=f"adm_stuadd_g_{grade}",
-                prompt_title=f"➕ Add Students — Grade {grade} ({stream_display_label(grade, stream)})\n\nSelect Section:",
-            )
-
-        elif data.startswith("adm_stuadd_sec_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            clear_input_states(context)
-            st_label = f" ({stream_display_label(grade, stream)})" if grade in ("11", "12") else ""
-            back_cb = f"adm_stuadd_st_{grade}_{stream}" if grade in ("11", "12") else f"adm_stuadd_g_{grade}"
-            kb = [
-                [InlineKeyboardButton("📄 By File (Excel / CSV)", callback_data=f"adm_stuin_file_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton("📋 Bulk Text (Paste Names)", callback_data=f"adm_stuin_bulk_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton("👤 Single Student", callback_data=f"adm_stuin_single_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)],
-            ]
-            await edit_or_send(
-                update,
-                f"➕ Add Students — Grade {grade}{st_label} • Section {sec_code}\n\nChoose how you want to register students:",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_stuin_file_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "add_students_file",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuadd_sec_{grade}_{stream}_{sec_code}")]]
-            await edit_or_send(
-                update,
-                f"📄 Upload Excel (.xlsx) or CSV (.csv) File — Grade {grade} Section {sec_code}\n\n"
-                "Send the file now. The bot will extract student names (and Sex if present) and auto-generate a unique 4-digit code for each student.",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_stuin_bulk_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "add_students_bulk",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuadd_sec_{grade}_{stream}_{sec_code}")]]
-            await edit_or_send(
-                update,
-                f"📋 Bulk Paste Students — Grade {grade} Section {sec_code}\n\n"
-                "Paste student names (one per line). Optional Sex (M/F) can be included:\n"
-                "Example:\n"
-                "ELIYAS NURI AHMED, M\n"
-                "EKRAM MUBAREK, F\n"
-                "ABUBEKIR MOHAMMED",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_stuin_single_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "add_single_student_name",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuadd_sec_{grade}_{stream}_{sec_code}")]]
-            await edit_or_send(
-                update,
-                f"👤 Single Student Registration — Grade {grade} Section {sec_code}\n\n✍️ Enter the student's full name:",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_singlesex_"):
-            sex_choice = data.split("_")[2]
-            state = context.user_data.get("adm_state") or {}
-            if state.get("action") != "add_single_student_sex":
-                await open_manage_section_menu(update, context)
-                return
-
-            grade = state["grade"]
-            stream = state["stream"]
-            sec_code = state["section"]
-            stu_name = state["student_name"]
-            sex_val = "" if sex_choice == "SKIP" else sex_choice
-
-            added, skipped = await register_students_into_section(
-                grade, stream, sec_code, [{"name": stu_name, "sex": sex_val}]
-            )
-            clear_input_states(context)
-
-            kb = [
-                [InlineKeyboardButton("➕ Add Another Student", callback_data=f"adm_stuin_single_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton("📋 View Full Section Roster", callback_data=f"adm_view_sec_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")],
-            ]
-            if added:
-                rec = added[0]
-                sex_txt = f" [{rec['sex']}]" if rec.get("sex") else ""
-                msg = (
-                    f"✅ Student Registered!\n\n"
-                    f"🏫 Grade {grade} — Section {sec_code}\n"
-                    f"👤 Name: {rec['name']}{sex_txt}\n"
-                    f"🔑 4-Digit Code: {rec['code']}"
-                )
-            else:
-                ex = skipped[0]
-                msg = (
-                    f"⚠️ Student Already Registered in Section {sec_code}:\n\n"
-                    f"👤 Name: {ex['name']}\n"
-                    f"🔑 Existing Code: {ex['code']}"
-                )
-            await edit_or_send(update, msg, InlineKeyboardMarkup(kb))
-
-        elif data == "adm_stu_view":
-            clear_input_states(context)
-            await edit_or_send(
-                update,
-                "📋 View Roster & 4-Digit Codes\n\nSelect Grade:",
-                build_adm_grade_keyboard("adm_view_g", "adm_section"),
-            )
-
-        elif data.startswith("adm_view_g_"):
-            grade = data.split("_")[3]
-            if grade in ("11", "12"):
-                await edit_or_send(
-                    update,
-                    f"📋 View Roster (Grade {grade})\n\nSelect Stream:",
-                    build_adm_stream_keyboard("adm_view_st", grade, "adm_stu_view"),
-                )
-            else:
-                await show_adm_section_picker(
-                    update,
-                    context,
-                    action_prefix="adm_view_sec",
-                    grade=grade,
-                    stream="general",
-                    back_cb="adm_stu_view",
-                    prompt_title=f"📋 View Roster — Grade {grade}\n\nSelect Section:",
-                )
-
-        elif data.startswith("adm_view_st_"):
-            parts = data.split("_")
-            grade, stream = parts[3], parts[4]
-            await show_adm_section_picker(
-                update,
-                context,
-                action_prefix="adm_view_sec",
-                grade=grade,
-                stream=stream,
-                back_cb=f"adm_view_g_{grade}",
-                prompt_title=f"📋 View Roster — Grade {grade} ({stream_display_label(grade, stream)})\n\nSelect Section:",
-            )
-
-        elif data.startswith("adm_view_sec_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            sec_obj = db_get(get_section_db_path(grade, stream, sec_code)) or {}
-            students_map = sec_obj.get("students") if isinstance(sec_obj.get("students"), dict) else {}
-            stu_list = [v for v in students_map.values() if isinstance(v, dict)]
-            text = format_roster_lines(grade, stream, sec_code, stu_list, "📋 Registered Students & 4-Digit Codes")
-            kb = [
-                [InlineKeyboardButton("➕ Add Students Here", callback_data=f"adm_stuadd_sec_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")],
-            ]
-            await send_long_text(update, text, InlineKeyboardMarkup(kb))
-
-        elif data == "adm_sec_edit":
-            clear_input_states(context)
-            await edit_or_send(
-                update,
-                "✏️ Edit Section\n\nSelect Grade:",
-                build_adm_grade_keyboard("adm_secedit_g", "adm_section"),
-            )
-
-        elif data.startswith("adm_secedit_g_"):
-            grade = data.split("_")[3]
-            if grade in ("11", "12"):
-                await edit_or_send(
-                    update,
-                    f"✏️ Edit Section (Grade {grade})\n\nSelect Stream:",
-                    build_adm_stream_keyboard("adm_secedit_st", grade, "adm_sec_edit"),
-                )
-            else:
-                await show_adm_section_picker(
-                    update,
-                    context,
-                    action_prefix="adm_secedit_sec",
-                    grade=grade,
-                    stream="general",
-                    back_cb="adm_sec_edit",
-                    prompt_title=f"✏️ Edit Section — Grade {grade}\n\nSelect Section:",
-                )
-
-        elif data.startswith("adm_secedit_st_"):
-            parts = data.split("_")
-            grade, stream = parts[3], parts[4]
-            await show_adm_section_picker(
-                update,
-                context,
-                action_prefix="adm_secedit_sec",
-                grade=grade,
-                stream=stream,
-                back_cb=f"adm_secedit_g_{grade}",
-                prompt_title=f"✏️ Edit Section — Grade {grade} ({stream_display_label(grade, stream)})\n\nSelect Section:",
-            )
-
-        elif data.startswith("adm_secedit_sec_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            sec_obj = db_get(get_section_db_path(grade, stream, sec_code)) or {}
-            stu_count = len(sec_obj.get("students") or {}) if isinstance(sec_obj.get("students"), dict) else 0
-            kb = [
-                [InlineKeyboardButton("🔤 Rename Section", callback_data=f"adm_secrename_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton("🗑 Delete Section", callback_data=f"adm_secdel_ask_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_sec_edit")],
-            ]
-            await edit_or_send(
-                update,
-                f"✏️ Section {sec_code} (Grade {grade} • {stream_display_label(grade, stream)})\nRegistered Students: {stu_count}",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_secrename_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[2], parts[3], parts[4]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "rename_section",
-                "grade": grade,
-                "stream": stream,
-                "old_section": sec_code,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_secedit_sec_{grade}_{stream}_{sec_code}")]]
-            await edit_or_send(
-                update,
-                f"🔤 Rename Section {sec_code}\n\n✍️ Enter the new section label (will be saved in CAPITAL):",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_secdel_ask_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            kb = [
-                [InlineKeyboardButton("⚠️ Yes, Delete Section", callback_data=f"adm_secdel_yes_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_secedit_sec_{grade}_{stream}_{sec_code}")],
-            ]
-            await edit_or_send(
-                update,
-                f"⚠️ Are you sure you want to delete Section {sec_code} (Grade {grade}) and all its student records?",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_secdel_yes_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            db_delete(get_section_db_path(grade, stream, sec_code))
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")]]
-            await edit_or_send(update, f"✅ Section {sec_code} has been deleted.", InlineKeyboardMarkup(kb))
-
-        elif data == "adm_stu_edit":
-            clear_input_states(context)
-            await edit_or_send(
-                update,
-                "✏️ Edit Student\n\nSelect Grade:",
-                build_adm_grade_keyboard("adm_stuedit_g", "adm_section"),
-            )
-
-        elif data.startswith("adm_stuedit_g_"):
-            grade = data.split("_")[3]
-            if grade in ("11", "12"):
-                await edit_or_send(
-                    update,
-                    f"✏️ Edit Student (Grade {grade})\n\nSelect Stream:",
-                    build_adm_stream_keyboard("adm_stuedit_st", grade, "adm_stu_edit"),
-                )
-            else:
-                await show_adm_section_picker(
-                    update,
-                    context,
-                    action_prefix="adm_stuedit_sec",
-                    grade=grade,
-                    stream="general",
-                    back_cb="adm_stu_edit",
-                    prompt_title=f"✏️ Edit Student — Grade {grade}\n\nSelect Section:",
-                )
-
-        elif data.startswith("adm_stuedit_st_"):
-            parts = data.split("_")
-            grade, stream = parts[3], parts[4]
-            await show_adm_section_picker(
-                update,
-                context,
-                action_prefix="adm_stuedit_sec",
-                grade=grade,
-                stream=stream,
-                back_cb=f"adm_stuedit_g_{grade}",
-                prompt_title=f"✏️ Edit Student — Grade {grade} ({stream_display_label(grade, stream)})\n\nSelect Section:",
-            )
-
-        elif data.startswith("adm_stuedit_sec_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "search_student_to_edit",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-            }
-            kb = [
-                [InlineKeyboardButton("📋 All Students (List All)", callback_data=f"adm_stuedit_all_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_stu_edit")],
-            ]
-            await edit_or_send(
-                update,
-                f"✏️ Edit Student — Grade {grade} Section {sec_code}\n\n"
-                "🔍 Enter student name or 4-digit code, or tap 📋 All Students to list everyone:",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_stuedit_all_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            sec_obj = db_get(get_section_db_path(grade, stream, sec_code)) or {}
-            students_map = sec_obj.get("students") if isinstance(sec_obj.get("students"), dict) else {}
-            sorted_items = sorted(
-                [(str(k), v) for k, v in students_map.items() if isinstance(v, dict)],
-                key=lambda pair: normalize_student_name(pair[1].get("name", "")),
-            )
-            kb: list[list[InlineKeyboardButton]] = []
-            for code_k, stu_v in sorted_items:
-                lbl = f"{stu_v.get('name')} (🔑 {code_k})"
-                kb.append([InlineKeyboardButton(lbl[:64], callback_data=f"adm_stupick_{grade}_{stream}_{sec_code}_{code_k}")])
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuedit_sec_{grade}_{stream}_{sec_code}")])
-            await edit_or_send(update, f"📋 All Students — Grade {grade} Section {sec_code} ({len(sorted_items)}):", InlineKeyboardMarkup(kb))
-
-        elif data.startswith("adm_stupick_"):
-            parts = data.split("_")
-            grade, stream, sec_code, stu_code = parts[2], parts[3], parts[4], parts[5]
-            stu = db_get(f"{get_section_db_path(grade, stream, sec_code)}/students/{stu_code}")
-            if not isinstance(stu, dict):
-                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")]]
-                await edit_or_send(update, "⚠️ Student record not found.", InlineKeyboardMarkup(kb))
-                return
-
-            sex_txt = stu.get("sex") or "Not set"
-            kb = [
-                [InlineKeyboardButton("🔤 Edit Name", callback_data=f"adm_stuname_{grade}_{stream}_{sec_code}_{stu_code}")],
-                [
-                    InlineKeyboardButton("♂️ Set M", callback_data=f"adm_stusex_{grade}_{stream}_{sec_code}_{stu_code}_M"),
-                    InlineKeyboardButton("♀️ Set F", callback_data=f"adm_stusex_{grade}_{stream}_{sec_code}_{stu_code}_F"),
-                ],
-                [InlineKeyboardButton("🗑 Remove Student", callback_data=f"adm_studel_{grade}_{stream}_{sec_code}_{stu_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuedit_sec_{grade}_{stream}_{sec_code}")],
-            ]
-            await edit_or_send(
-                update,
-                f"👤 Student Details\n\n"
-                f"Name: {stu.get('name')}\n"
-                f"Sex: {sex_txt}\n"
-                f"🔑 4-Digit Code: {stu_code}\n"
-                f"🏫 Grade {grade} — Section {sec_code}",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_stuname_"):
-            parts = data.split("_")
-            grade, stream, sec_code, stu_code = parts[2], parts[3], parts[4], parts[5]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "edit_student_name",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-                "code": stu_code,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stupick_{grade}_{stream}_{sec_code}_{stu_code}")]]
-            await edit_or_send(update, "✍️ Enter the updated full name for this student:", InlineKeyboardMarkup(kb))
-
-        elif data.startswith("adm_stusex_"):
-            parts = data.split("_")
-            grade, stream, sec_code, stu_code, new_sex = parts[2], parts[3], parts[4], parts[5], parts[6]
-            db_patch(f"{get_section_db_path(grade, stream, sec_code)}/students/{stu_code}", {"sex": new_sex})
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stupick_{grade}_{stream}_{sec_code}_{stu_code}")]]
-            await edit_or_send(update, f"✅ Sex updated to {new_sex}.", InlineKeyboardMarkup(kb))
-
-        elif data.startswith("adm_studel_"):
-            parts = data.split("_")
-            grade, stream, sec_code, stu_code = parts[2], parts[3], parts[4], parts[5]
-            db_delete(f"{get_section_db_path(grade, stream, sec_code)}/students/{stu_code}")
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")]]
-            await edit_or_send(update, f"✅ Student (Code: {stu_code}) removed from Section {sec_code}.", InlineKeyboardMarkup(kb))
-
-        # --- Delete All Roster ---
-        elif data == "adm_roster_del_menu":
-            clear_input_states(context)
-            await edit_or_send(
-                update,
-                "🗑 Delete All Roster\n\nSelect Grade to clear an entire section student roster:",
-                build_adm_grade_keyboard("adm_rdel_g", "adm_section"),
-            )
-
-        elif data.startswith("adm_rdel_g_"):
-            grade = data.split("_")[3]
-            if grade in ("11", "12"):
-                await edit_or_send(
-                    update,
-                    f"🗑 Delete All Roster (Grade {grade})\n\nSelect Stream:",
-                    build_adm_stream_keyboard("adm_rdel_st", grade, "adm_roster_del_menu"),
-                )
-            else:
-                await show_adm_section_picker(
-                    update,
-                    context,
-                    action_prefix="adm_rdel_sec",
-                    grade=grade,
-                    stream="general",
-                    back_cb="adm_roster_del_menu",
-                    prompt_title=f"🗑 Delete All Roster — Grade {grade}\n\nSelect Section:",
-                )
-
-        elif data.startswith("adm_rdel_st_"):
-            parts = data.split("_")
-            grade, stream = parts[3], parts[4]
-            await show_adm_section_picker(
-                update,
-                context,
-                action_prefix="adm_rdel_sec",
-                grade=grade,
-                stream=stream,
-                back_cb=f"adm_rdel_g_{grade}",
-                prompt_title=f"🗑 Delete All Roster — Grade {grade} ({stream_display_label(grade, stream)})\n\nSelect Section:",
-            )
-
-        elif data.startswith("adm_rdel_sec_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            kb = [
-                [InlineKeyboardButton("⚠️ Yes, Delete All Students in Section", callback_data=f"adm_rdel_yes_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")],
-            ]
-            await edit_or_send(
-                update,
-                f"⚠️ Confirm Delete All Roster\n\nThis will delete ALL registered students and their 4-digit codes in Grade {grade} Section {sec_code}.",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_rdel_yes_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            db_delete(f"{get_section_db_path(grade, stream, sec_code)}/students")
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")]]
-            await edit_or_send(
-                update,
-                f"✅ All registered students in Grade {grade} Section {sec_code} have been deleted.",
-                InlineKeyboardMarkup(kb),
-            )
-
-        # ==========================================
-        # MANAGE RESULT CALLBACKS
-        # ==========================================
-        elif data == "adm_result":
-            await open_manage_result_menu(update, context)
-
-        # --- Add Result ---
-        elif data == "adm_res_add":
-            clear_input_states(context)
-            await edit_or_send(
-                update,
-                "➕ Add Result\n\nSelect Grade:",
-                build_adm_grade_keyboard("adm_resadd_g", "adm_result"),
-            )
-
-        elif data.startswith("adm_resadd_g_"):
-            grade = data.split("_")[3]
-            if grade in ("11", "12"):
-                await edit_or_send(
-                    update,
-                    f"➕ Add Result (Grade {grade})\n\nSelect Stream:",
-                    build_adm_stream_keyboard("adm_resadd_st", grade, "adm_res_add"),
-                )
-            else:
-                await show_adm_section_picker(
-                    update,
-                    context,
-                    action_prefix="adm_resadd_sec",
-                    grade=grade,
-                    stream="general",
-                    back_cb="adm_res_add",
-                    prompt_title=f"➕ Add Result — Grade {grade}\n\nSelect Section:",
-                )
-
-        elif data.startswith("adm_resadd_st_"):
-            parts = data.split("_")
-            grade, stream = parts[3], parts[4]
-            await show_adm_section_picker(
-                update,
-                context,
-                action_prefix="adm_resadd_sec",
-                grade=grade,
-                stream=stream,
-                back_cb=f"adm_resadd_g_{grade}",
-                prompt_title=f"➕ Add Result — Grade {grade} ({stream_display_label(grade, stream)})\n\nSelect Section:",
-            )
-
-        elif data.startswith("adm_resadd_sec_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            clear_input_states(context)
-            st_label = f" ({stream_display_label(grade, stream)})" if grade in ("11", "12") else ""
-            back_cb = f"adm_resadd_st_{grade}_{stream}" if grade in ("11", "12") else f"adm_resadd_g_{grade}"
-            kb = [
-                [InlineKeyboardButton("📄 Upload Roster File (.xlsx / .csv)", callback_data=f"adm_resfile_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton("📘 Each Subject (By File)", callback_data=f"adm_reseach_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)],
-            ]
-            await edit_or_send(
-                update,
-                f"➕ Add Result — Grade {grade}{st_label} • Section {sec_code}\n\nChoose how to enter results:",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_resfile_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[2], parts[3], parts[4]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "upload_result_file",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resadd_sec_{grade}_{stream}_{sec_code}")]]
-            await edit_or_send(
-                update,
-                f"📄 Upload Roster File — Grade {grade} Section {sec_code}\n\n"
-                "Send the .xlsx or .csv roster file now. The bot will match student names against registered students "
-                "and report any unregistered or missing students.",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_reseach_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[2], parts[3], parts[4]
-            subjects = get_subjects_for_grade_stream(grade, stream)
-            kb = [
-                [InlineKeyboardButton(s_name, callback_data=f"adm_ressub_{grade}_{stream}_{sec_code}_{s_code}")]
-                for s_name, s_code in subjects
-            ]
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resadd_sec_{grade}_{stream}_{sec_code}")])
-            await edit_or_send(
-                update,
-                f"📘 Each Subject (By File) — Grade {grade} Section {sec_code}\n\nSelect Subject:",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_ressub_"):
-            parts = data.split("_")
-            grade, stream, sec_code, sub_code = parts[2], parts[3], parts[4], parts[5]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "each_subject_file_upload",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-                "subject": sub_code,
-            }
-            s_name = SUBJECT_NAME_MAP.get(sub_code, sub_code.upper())
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_reseach_{grade}_{stream}_{sec_code}")]]
-            await edit_or_send(
-                update,
-                f"📄 {s_name} Score File — Grade {grade} Section {sec_code}\n\n"
-                "Send the .xlsx or .csv file for this subject. The bot will read the top mark columns "
-                "and ask you to enter their exam titles IN ORDER.",
-                InlineKeyboardMarkup(kb),
-            )
-
-        # --- Edit Result (With Inline Exam Titles & All Shortcut) ---
-        elif data == "adm_res_edit":
-            clear_input_states(context)
-            await edit_or_send(
-                update,
-                "✏️ Edit Result\n\nSelect Grade:",
-                build_adm_grade_keyboard("adm_resedit_g", "adm_result"),
-            )
-
-        elif data.startswith("adm_resedit_g_"):
-            grade = data.split("_")[3]
-            if grade in ("11", "12"):
-                await edit_or_send(
-                    update,
-                    f"✏️ Edit Result (Grade {grade})\n\nSelect Stream:",
-                    build_adm_stream_keyboard("adm_resedit_st", grade, "adm_res_edit"),
-                )
-            else:
-                await show_adm_section_picker(
-                    update,
-                    context,
-                    action_prefix="adm_resedit_sec",
-                    grade=grade,
-                    stream="general",
-                    back_cb="adm_res_edit",
-                    prompt_title=f"✏️ Edit Result — Grade {grade}\n\nSelect Section:",
-                )
-
-        elif data.startswith("adm_resedit_st_"):
-            parts = data.split("_")
-            grade, stream = parts[3], parts[4]
-            await show_adm_section_picker(
-                update,
-                context,
-                action_prefix="adm_resedit_sec",
-                grade=grade,
-                stream=stream,
-                back_cb=f"adm_resedit_g_{grade}",
-                prompt_title=f"✏️ Edit Result — Grade {grade} ({stream_display_label(grade, stream)})\n\nSelect Section:",
-            )
-
-        elif data.startswith("adm_resedit_sec_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "edit_result_search",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-            }
-            kb = [
-                [InlineKeyboardButton("📘 By Subject & Exam Title", callback_data=f"adm_resed_subpick_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton("📋 All Students (List All)", callback_data=f"adm_resed_allstu_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_res_edit")],
-            ]
-            await edit_or_send(
-                update,
-                f"✏️ Edit Result — Grade {grade} Section {sec_code}\n\n"
-                "🔍 Type a student name or 4-digit code to search, or choose an option below:",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_resed_subpick_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            subjects = get_subjects_for_grade_stream(grade, stream)
-            kb = [
-                [InlineKeyboardButton(s_name, callback_data=f"adm_resed_titles_{grade}_{stream}_{sec_code}_{s_code}")]
-                for s_name, s_code in subjects
-            ]
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resedit_sec_{grade}_{stream}_{sec_code}")])
-            await edit_or_send(update, f"📘 Select Subject to Edit — Section {sec_code}:", InlineKeyboardMarkup(kb))
-
-        elif data.startswith("adm_resed_titles_"):
-            parts = data.split("_")
-            grade, stream, sec_code, sub_code = parts[3], parts[4], parts[5], parts[6]
-            res_path = get_result_section_db_path(grade, sec_code)
-            exam_cat = db_get(f"{res_path}/subject_exams/{sub_code}") or {}
-
-            # Also gather any exam titles stored on student records for this subject
-            res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-            res_students = res_sec.get("students") if isinstance(res_sec.get("students"), dict) else {}
-            title_items: dict[str, str] = {}
-            if isinstance(exam_cat, dict):
-                for tk, tv in exam_cat.items():
-                    if isinstance(tv, dict) and tv.get("title"):
-                        title_items[str(tk)] = str(tv["title"])
-
-            for _, stu_obj in res_students.items():
-                if not isinstance(stu_obj, dict):
-                    continue
-                s_entry = (stu_obj.get("subjects") or {}).get(sub_code)
-                if isinstance(s_entry, dict):
-                    assessments = s_entry.get("assessments")
-                    if isinstance(assessments, dict):
-                        for ak, aobj in assessments.items():
-                            if isinstance(aobj, dict):
-                                t_lbl = str(aobj.get("exam") or ak)
-                                title_items.setdefault(_slugify_exam_key(t_lbl), t_lbl)
-                    elif s_entry.get("exam"):
-                        t_lbl = str(s_entry["exam"])
-                        title_items.setdefault(_slugify_exam_key(t_lbl), t_lbl)
-
-            s_name = SUBJECT_NAME_MAP.get(sub_code, sub_code.upper())
-            kb: list[list[InlineKeyboardButton]] = []
-            for t_key, t_label in title_items.items():
-                kb.append([InlineKeyboardButton(f"📝 {t_label}", callback_data=f"adm_resed_tact_{grade}_{stream}_{sec_code}_{sub_code}_{t_key}")])
-
-            kb.append([InlineKeyboardButton("📋 All Students in Subject", callback_data=f"adm_resed_suball_{grade}_{stream}_{sec_code}_{sub_code}")])
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resed_subpick_{grade}_{stream}_{sec_code}_{sub_code}")])
-            await edit_or_send(update, f"📝 {s_name} — Select Exam Title:", InlineKeyboardMarkup(kb))
-
-        elif data.startswith("adm_resed_tact_"):
-            parts = data.split("_")
-            grade, stream, sec_code, sub_code, t_key = parts[3], parts[4], parts[5], parts[6], parts[7]
-            res_path = get_result_section_db_path(grade, sec_code)
-            exam_cat = db_get(f"{res_path}/subject_exams/{sub_code}") or {}
-            t_label = (exam_cat.get(t_key) or {}).get("title") if isinstance(exam_cat, dict) else t_key
-            t_label = t_label or t_key
-
-            kb = [
-                [InlineKeyboardButton("📋 All Students (List All)", callback_data=f"adm_resed_tlist_{grade}_{stream}_{sec_code}_{sub_code}_{t_key}")],
-                [InlineKeyboardButton("✏️ Edit Exam Title", callback_data=f"adm_resed_trename_{grade}_{stream}_{sec_code}_{sub_code}_{t_key}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resed_titles_{grade}_{stream}_{sec_code}_{sub_code}")],
-            ]
-            await edit_or_send(
-                update,
-                f"📝 {SUBJECT_NAME_MAP.get(sub_code, sub_code.upper())} — Title: {t_label}\n\nChoose action:",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_resed_tlist_"):
-            parts = data.split("_")
-            grade, stream, sec_code, sub_code, t_key = parts[3], parts[4], parts[5], parts[6], parts[7]
-            res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-            res_students = res_sec.get("students") if isinstance(res_sec.get("students"), dict) else {}
-            res_path = get_result_section_db_path(grade, sec_code)
-            exam_cat = db_get(f"{res_path}/subject_exams/{sub_code}") or {}
-            t_label = (exam_cat.get(t_key) or {}).get("title") if isinstance(exam_cat, dict) else t_key
-
-            sorted_stus = sorted(
-                [(str(k), v) for k, v in res_students.items() if isinstance(v, dict)],
-                key=lambda pair: normalize_student_name(pair[1].get("name", "")),
-            )
-
-            kb: list[list[InlineKeyboardButton]] = []
-            for code_k, stu_v in sorted_stus:
-                s_entry = (stu_v.get("subjects") or {}).get(sub_code)
-                sc_display = "—"
-                if isinstance(s_entry, dict):
-                    assessments = s_entry.get("assessments")
-                    if isinstance(assessments, dict) and t_key in assessments and isinstance(assessments[t_key], dict):
-                        sc_display = str(assessments[t_key].get("score", "—"))
-                    elif _slugify_exam_key(str(s_entry.get("exam", ""))) == t_key and s_entry.get("score") is not None:
-                        sc_display = str(s_entry["score"])
-                lbl = f"{stu_v.get('name')}: {sc_display}"
-                kb.append([InlineKeyboardButton(lbl[:64], callback_data=f"adm_resed_tset_{grade}_{stream}_{sec_code}_{sub_code}_{t_key}_{code_k}")])
-
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resed_tact_{grade}_{stream}_{sec_code}_{sub_code}_{t_key}")])
-            await edit_or_send(
-                update,
-                f"📋 All Students — {t_label} ({len(sorted_stus)})\nTap a student to edit score:",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_resed_tset_"):
-            parts = data.split("_")
-            grade, stream, sec_code, sub_code, t_key, stu_code = parts[3], parts[4], parts[5], parts[6], parts[7], parts[8]
-            res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-            stu_obj = (res_sec.get("students") or {}).get(stu_code) or {}
-            stu_name = stu_obj.get("name", "Student")
-            res_path = get_result_section_db_path(grade, sec_code)
-            exam_cat = db_get(f"{res_path}/subject_exams/{sub_code}") or {}
-            t_label = (exam_cat.get(t_key) or {}).get("title") if isinstance(exam_cat, dict) else t_key
-
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "edit_title_student_score",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-                "subject": sub_code,
-                "title_key": t_key,
-                "title_label": t_label,
-                "student_code": stu_code,
-                "student_name": stu_name,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resed_tlist_{grade}_{stream}_{sec_code}_{sub_code}_{t_key}")]]
-            await edit_or_send(
-                update,
-                f"✍️ {stu_name} ({stu_code})\nTitle: {t_label}\n\nEnter new score (or 'delete' to remove):",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_resed_trename_"):
-            parts = data.split("_")
-            grade, stream, sec_code, sub_code, t_key = parts[3], parts[4], parts[5], parts[6], parts[7]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "rename_exam_title",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-                "subject": sub_code,
-                "title_key": t_key,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resed_tact_{grade}_{stream}_{sec_code}_{sub_code}_{t_key}")]]
-            await edit_or_send(update, "✍️ Enter the new exam title:", InlineKeyboardMarkup(kb))
-
-        elif data.startswith("adm_resed_suball_"):
-            parts = data.split("_")
-            grade, stream, sec_code, sub_code = parts[3], parts[4], parts[5], parts[6]
-            res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-            res_students = res_sec.get("students") if isinstance(res_sec.get("students"), dict) else {}
-            sorted_stus = sorted(
-                [(str(k), v) for k, v in res_students.items() if isinstance(v, dict)],
-                key=lambda pair: normalize_student_name(pair[1].get("name", "")),
-            )
-            kb: list[list[InlineKeyboardButton]] = []
-            for code_k, stu_v in sorted_stus:
-                s_entry = (stu_v.get("subjects") or {}).get(sub_code)
-                sc_str = str(s_entry.get("score")) if isinstance(s_entry, dict) and s_entry.get("score") is not None else (str(s_entry) if s_entry is not None else "—")
-                lbl = f"{stu_v.get('name')}: {sc_str}"
-                kb.append([InlineKeyboardButton(lbl[:64], callback_data=f"adm_resedsub_{grade}_{stream}_{sec_code}_{code_k}_{sub_code}")])
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resed_titles_{grade}_{stream}_{sec_code}_{sub_code}")])
-            await edit_or_send(
-                update,
-                f"📋 All Students in {SUBJECT_NAME_MAP.get(sub_code, sub_code.upper())} ({len(sorted_stus)}):",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_resed_allstu_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-            res_students = res_sec.get("students") if isinstance(res_sec.get("students"), dict) else {}
-            sorted_stus = sorted(
-                [(str(k), v) for k, v in res_students.items() if isinstance(v, dict)],
-                key=lambda pair: normalize_student_name(pair[1].get("name", "")),
-            )
-            kb: list[list[InlineKeyboardButton]] = []
-            for code_k, stu_v in sorted_stus:
-                avg_str = str(stu_v.get("average")) if stu_v.get("average") is not None else "—"
-                lbl = f"{stu_v.get('name')} (Avg: {avg_str})"
-                kb.append([InlineKeyboardButton(lbl[:64], callback_data=f"adm_resedstu_{grade}_{stream}_{sec_code}_{code_k}")])
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resedit_sec_{grade}_{stream}_{sec_code}")])
-            await edit_or_send(update, f"📋 All Students — Grade {grade} Section {sec_code} ({len(sorted_stus)}):", InlineKeyboardMarkup(kb))
-
-        elif data.startswith("adm_resedstu_"):
-            parts = data.split("_")
-            grade, stream, sec_code, stu_code = parts[2], parts[3], parts[4], parts[5]
-            res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-            stu_obj = (res_sec.get("students") or {}).get(stu_code) or {}
-            stu_name = stu_obj.get("name", "Student")
-            subjs = stu_obj.get("subjects") if isinstance(stu_obj.get("subjects"), dict) else {}
-
-            lines = [f"👤 {stu_name} ({stu_code}) — Grade {grade} Sec {sec_code}", f"Average: {stu_obj.get('average', 'N/A')}", ""]
-            kb: list[list[InlineKeyboardButton]] = []
-            for s_code, s_val in subjs.items():
-                s_label = SUBJECT_NAME_MAP.get(s_code, s_code.upper())
-                if isinstance(s_val, dict):
-                    lines.append(f"• {s_label} ({s_val.get('exam', 'Exam')}): {s_val.get('score')}")
-                else:
-                    lines.append(f"• {s_label}: {s_val}")
-                kb.append([InlineKeyboardButton(f"✏️ Edit {s_label}", callback_data=f"adm_resedsub_{grade}_{stream}_{sec_code}_{stu_code}_{s_code}")])
-
-            kb.append([InlineKeyboardButton("🗑 Clear Student Results", callback_data=f"adm_resclrstu_{grade}_{stream}_{sec_code}_{stu_code}")])
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resedit_sec_{grade}_{stream}_{sec_code}")])
-            await edit_or_send(update, "\n".join(lines), InlineKeyboardMarkup(kb))
-
-        elif data.startswith("adm_resedsub_"):
-            parts = data.split("_")
-            grade, stream, sec_code, stu_code, sub_code = parts[2], parts[3], parts[4], parts[5], parts[6]
-            clear_input_states(context)
-            context.user_data["adm_state"] = {
-                "action": "edit_student_subject_score",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-                "student_code": stu_code,
-                "subject": sub_code,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resedstu_{grade}_{stream}_{sec_code}_{stu_code}")]]
-            await edit_or_send(
-                update,
-                f"✍️ Enter new score for {SUBJECT_NAME_MAP.get(sub_code, sub_code.upper())} (or type 'delete' to remove this subject score):",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_resclrstu_"):
-            parts = data.split("_")
-            grade, stream, sec_code, stu_code = parts[2], parts[3], parts[4], parts[5]
-            db_patch(
-                f"{get_result_section_db_path(grade, sec_code)}/students/{stu_code}",
-                {"subjects": {}, "average": None},
-            )
-            recompute_and_sync_top_lists()
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resedstu_{grade}_{stream}_{sec_code}_{stu_code}")]]
-            await edit_or_send(update, "✅ Student's subject results cleared.", InlineKeyboardMarkup(kb))
-
-        # --- Release / Close Status ---
-        elif data == "adm_res_status":
-            clear_input_states(context)
-            meta = db_get("/school_results/meta") or {}
-            all_closed = bool(meta.get("all_closed", False))
-            kb = [
-                [InlineKeyboardButton("🔒 Manage Section Release / Close", callback_data="adm_resst_secmenu")],
-                [InlineKeyboardButton("🏆 Manage Grade Close", callback_data="adm_resst_grademenu")],
+    if msg == "📊 Result":
+        context.user_data.clear()
+        kb = InlineKeyboardMarkup(
+            [
                 [
                     InlineKeyboardButton(
-                        f"{'🔓 Reopen All' if all_closed else '🔒 Close All (Enable Top in All)'}",
-                        callback_data="adm_resst_toggleall",
+                        "🕒 My Quiz History", callback_data="res_mode:quiz_hist"
                     )
                 ],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_result")],
+                [
+                    InlineKeyboardButton(
+                        "🏫 Grade Result (4-Digit Code)",
+                        callback_data="res_mode:grade_res",
+                    )
+                ],
             ]
-            await edit_or_send(
-                update,
-                f"🔓 Release / 🔒 Close Controls\n\nSchool-wide All Closed: {'YES' if all_closed else 'NO'}",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data == "adm_resst_toggleall":
-            meta = db_get("/school_results/meta") or {}
-            new_val = not bool(meta.get("all_closed", False))
-            db_patch("/school_results/meta", {"all_closed": new_val})
-            recompute_and_sync_top_lists()
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_res_status")]]
-            await edit_or_send(
-                update,
-                f"✅ School-wide All Closed set to: {'YES (Top in All active)' if new_val else 'NO'}",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data == "adm_resst_grademenu":
-            meta = db_get("/school_results/meta") or {}
-            g_closed = meta.get("grades_closed") if isinstance(meta.get("grades_closed"), dict) else {}
-            kb = []
-            for g in ("9", "10", "11", "12"):
-                is_c = bool(g_closed.get(g, False))
-                kb.append([InlineKeyboardButton(f"Grade {g}: {'🔒 Closed' if is_c else '🔓 Open'}", callback_data=f"adm_resst_toggleg_{g}")])
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_res_status")])
-            await edit_or_send(update, "🏆 Grade Close Controls (enables Top in Grade when closed):", InlineKeyboardMarkup(kb))
-
-        elif data.startswith("adm_resst_toggleg_"):
-            g = data.split("_")[3]
-            meta = db_get("/school_results/meta") or {}
-            g_closed = meta.get("grades_closed") if isinstance(meta.get("grades_closed"), dict) else {}
-            new_c = not bool(g_closed.get(g, False))
-            db_patch("/school_results/meta/grades_closed", {g: new_c})
-            recompute_and_sync_top_lists()
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_resst_grademenu")]]
-            await edit_or_send(update, f"✅ Grade {g} closed status set to: {'Closed' if new_c else 'Open'}.", InlineKeyboardMarkup(kb))
-
-        elif data == "adm_resst_secmenu":
-            await edit_or_send(
-                update,
-                "🔒 Section Release / Close\n\nSelect Grade:",
-                build_adm_grade_keyboard("adm_resst_g", "adm_res_status"),
-            )
-
-        elif data.startswith("adm_resst_g_"):
-            grade = data.split("_")[3]
-            if grade in ("11", "12"):
-                await edit_or_send(
-                    update,
-                    f"🔒 Section Status (Grade {grade})\n\nSelect Stream:",
-                    build_adm_stream_keyboard("adm_resst_st", grade, "adm_resst_secmenu"),
-                )
-            else:
-                await show_adm_section_picker(
-                    update,
-                    context,
-                    action_prefix="adm_resst_sec",
-                    grade=grade,
-                    stream="general",
-                    back_cb="adm_resst_secmenu",
-                    prompt_title=f"🔒 Section Status — Grade {grade}\n\nSelect Section:",
-                )
-
-        elif data.startswith("adm_resst_st_"):
-            parts = data.split("_")
-            grade, stream = parts[3], parts[4]
-            await show_adm_section_picker(
-                update,
-                context,
-                action_prefix="adm_resst_sec",
-                grade=grade,
-                stream=stream,
-                back_cb=f"adm_resst_g_{grade}",
-                prompt_title=f"🔒 Section Status — Grade {grade} ({stream_display_label(grade, stream)})\n\nSelect Section:",
-            )
-
-        elif data.startswith("adm_resst_sec_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-            rel_flag = bool(res_sec.get("released", False))
-            clo_flag = bool(res_sec.get("closed", False))
-            kb = [
-                [InlineKeyboardButton(f"{'🔒 Unrelease' if rel_flag else '🔓 Release Results'}", callback_data=f"adm_resst_rel_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(f"{'🔓 Reopen Section' if clo_flag else '🔒 Close Section (Top in Class)'}", callback_data=f"adm_resst_clo_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_res_status")],
-            ]
-            await edit_or_send(
-                update,
-                f"📌 Grade {grade} — Section {sec_code}\n"
-                f"Released: {'YES' if rel_flag else 'NO'}\n"
-                f"Closed: {'YES' if clo_flag else 'NO'}",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_resst_rel_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-            new_rel = not bool(res_sec.get("released", False))
-            db_patch(get_result_section_db_path(grade, sec_code), {"released": new_rel})
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resst_sec_{grade}_{stream}_{sec_code}")]]
-            await edit_or_send(update, f"✅ Section {sec_code} released status: {'Released' if new_rel else 'Hidden'}.", InlineKeyboardMarkup(kb))
-
-        elif data.startswith("adm_resst_clo_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-            new_clo = not bool(res_sec.get("closed", False))
-            db_patch(get_result_section_db_path(grade, sec_code), {"closed": new_clo})
-            recompute_and_sync_top_lists()
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resst_sec_{grade}_{stream}_{sec_code}")]]
-            await edit_or_send(update, f"✅ Section {sec_code} closed status: {'Closed' if new_clo else 'Open'}.", InlineKeyboardMarkup(kb))
-
-        # --- Delete All Results for a Section ---
-        elif data == "adm_res_delall_menu":
-            clear_input_states(context)
-            await edit_or_send(
-                update,
-                "🗑 Delete All Results\n\nSelect Grade to delete a section's results:",
-                build_adm_grade_keyboard("adm_resdel_g", "adm_result"),
-            )
-
-        elif data.startswith("adm_resdel_g_"):
-            grade = data.split("_")[3]
-            if grade in ("11", "12"):
-                await edit_or_send(
-                    update,
-                    f"🗑 Delete All Results (Grade {grade})\n\nSelect Stream:",
-                    build_adm_stream_keyboard("adm_resdel_st", grade, "adm_res_delall_menu"),
-                )
-            else:
-                await show_adm_section_picker(
-                    update,
-                    context,
-                    action_prefix="adm_resdel_sec",
-                    grade=grade,
-                    stream="general",
-                    back_cb="adm_res_delall_menu",
-                    prompt_title=f"🗑 Delete All Results — Grade {grade}\n\nSelect Section:",
-                )
-
-        elif data.startswith("adm_resdel_st_"):
-            parts = data.split("_")
-            grade, stream = parts[3], parts[4]
-            await show_adm_section_picker(
-                update,
-                context,
-                action_prefix="adm_resdel_sec",
-                grade=grade,
-                stream=stream,
-                back_cb=f"adm_resdel_g_{grade}",
-                prompt_title=f"🗑 Delete All Results — Grade {grade} ({stream_display_label(grade, stream)})\n\nSelect Section:",
-            )
-
-        elif data.startswith("adm_resdel_sec_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            kb = [
-                [InlineKeyboardButton("⚠️ Yes, Delete All Section Results", callback_data=f"adm_resdel_yes_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_result")],
-            ]
-            await edit_or_send(
-                update,
-                f"⚠️ Confirm Delete All Results\n\nThis will delete all recorded results in Grade {grade} Section {sec_code}.",
-                InlineKeyboardMarkup(kb),
-            )
-
-        elif data.startswith("adm_resdel_yes_"):
-            parts = data.split("_")
-            grade, stream, sec_code = parts[3], parts[4], parts[5]
-            db_delete(get_result_section_db_path(grade, sec_code))
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_result")]]
-            await edit_or_send(update, f"✅ All results for Grade {grade} Section {sec_code} have been deleted.", InlineKeyboardMarkup(kb))
-
-
-# ==========================================
-# 11. DOCUMENT & TEXT INPUT HANDLERS
-# ==========================================
-async def handle_document_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles uploaded Excel/CSV files for Admin Manage Section and Manage Result."""
-    if not update.message or not update.message.document:
+        )
+        await update.message.reply_text(
+            "📊 የትኛውን ውጤት ማየት ይፈልጋሉ?",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
         return
 
-    state = context.user_data.get("adm_state") or {}
-    action = state.get("action")
-    if action not in ("add_students_file", "upload_result_file", "each_subject_file_upload"):
+    if msg == "🛠 Admin Dashboard":
+        context.user_data.clear()
+        if not is_any_admin(user.id):
+            await update.message.reply_text("❌ የAdmin Dashboard መዳረሻ የለህም።")
+            return
+        rec = get_admin_role_record(user.id)
+        await update.message.reply_text(
+            f"🛠 *Admin Dashboard*\nደረጃህ: *{rec.get('role')}*",
+            parse_mode="Markdown",
+            reply_markup=admin_dashboard_inline(user.id),
+        )
         return
 
-    if not is_authorized_admin(update.effective_user):
+    # State-driven text inputs
+    if state == "awaiting_student_code_for_result":
+        await handle_student_code_lookup(update, context, msg)
+        return
+
+    if state == "awaiting_exam_titles_in_order":
+        await handle_exam_titles_input(update, context, msg)
+        return
+
+    if state == "awaiting_edit_title_name":
+        await handle_edit_title_name(update, context, msg)
+        return
+
+    if state == "awaiting_find_code_query":
+        await handle_find_code_query(update, context, msg)
+        return
+
+    if state == "awaiting_add_admin_id":
+        await handle_add_admin_id(update, context, msg)
+        return
+
+    if state == "awaiting_teacher_sections":
+        await handle_teacher_sections_input(update, context, msg)
+        return
+
+    if state == "awaiting_broadcast_message":
+        await handle_broadcast_send(update, context, msg)
+        return
+
+    await update.message.reply_text(
+        "እባክዎ ከታች ካሉት ቁልፎች አንዱን ይምረጡ ወይም `/start` ይጠቀሙ።",
+        reply_markup=main_menu_keyboard(user.id),
+    )
+
+
+# ---------------------------------------------------------
+# 7. STUDENT RESULT VIEW (WITH ALL = SUM OF EACH SUBJECT)
+# ---------------------------------------------------------
+async def handle_student_code_lookup(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, code_input: str
+) -> None:
+    code = code_input.strip()
+    if not (code.isdigit() and len(code) == 4):
+        await update.message.reply_text("⚠️ እባክዎ ትክክለኛ የ4-digit ኮድ ያስገቡ (ለምሳሌ `1042`)።")
+        return
+
+    grade = context.user_data.get("res_grade")
+    stream = context.user_data.get("res_stream")
+    section = context.user_data.get("res_section")
+    s_key = section_key(grade, section, stream)
+
+    sec_meta = db.get(f"school_sections/{s_key}") or {}
+    students = sec_meta.get("students") or {}
+    st_info = students.get(code)
+
+    if not st_info:
+        await update.message.reply_text(
+            f"❌ በ *{s_key}* ውስጥ `{code}` በሚል ኮድ የተመዘገበ ተማሪ አልተገኘም።",
+            parse_mode="Markdown",
+        )
+        return
+
+    sec_results = db.get(f"school_results/{s_key}") or {}
+    subjects = get_subjects_for(grade, stream)
+
+    # All ሲመረጥ የእያንዳንዱ Each Subject ውጤት ድምር (Total / Sum) ብቻ ይቀመጣል
+    lines = [
+        f"🎓 *የተማሪ ውጤት ሪፖርት*",
+        f"• ስም: *{st_info.get('name', 'N/A')}*",
+        f"• ኮድ: `{code}` | ሴክሽን: *{s_key}*",
+        "──────────────────────",
+        "📌 *የእያንዳንዱ ትምህርት ድምር (Each Subject Total):*",
+    ]
+
+    grand_total = 0.0
+    for subj in subjects:
+        t_map, _ = compute_subject_total_and_map(sec_results, subj)
+        subj_total = float(t_map.get(code, 0.0))
+        grand_total += subj_total
+        lines.append(f"• {subj}: *{subj_total:g}*")
+
+    avg = round(grand_total / len(subjects), 2) if subjects else 0.0
+    lines.append("──────────────────────")
+    lines.append(f"🧮 *ጠቅላላ ድምር (Grand Total):* `{grand_total:g}`")
+    lines.append(f"📊 *አማካኝ (Average):* `{avg}`")
+
+    context.user_data.pop("state", None)
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+# ---------------------------------------------------------
+# 8. MANAGE RESULT: FILE UPLOAD, TITLES, EDIT & DELETE TITLE+SCORES, ROSTER CHECK
+# ---------------------------------------------------------
+async def handle_document_upload(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    user = update.effective_user
+    if not is_any_admin(user.id):
         return
 
     doc = update.message.document
-    filename = doc.file_name or "upload.xlsx"
-    grade = state["grade"]
-    stream = state["stream"]
-    sec_code = state["section"]
-
-    await delete_user_message(update)
-
-    try:
-        tg_file = await doc.get_file()
-        bio = io.BytesIO()
-        await tg_file.download_to_memory(out=bio)
-        raw_bytes = bio.getvalue()
-    except Exception as e:
-        await update.message.reply_text(f"⚠️ Could not download file: {e}")
+    if not doc:
         return
 
-    if action == "add_students_file":
-        try:
-            parsed = parse_students_from_spreadsheet(raw_bytes, filename)
-        except Exception as e:
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuadd_sec_{grade}_{stream}_{sec_code}")]]
-            await update.message.reply_text(f"⚠️ Could not read file: {e}", reply_markup=InlineKeyboardMarkup(kb))
-            return
+    mode = context.user_data.get("upload_mode")
+    if mode not in ("each_subject_file", "homeroom_roster_file"):
+        await update.message.reply_text(
+            "⚠️ ፋይል ለማስገባት መጀመሪያ ከ *Manage Result* ውስጥ አማራጭ ይምረጡ።",
+            parse_mode="Markdown",
+        )
+        return
 
-        if not parsed:
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuadd_sec_{grade}_{stream}_{sec_code}")]]
+    file_obj = await doc.get_file()
+    raw_bytes = await file_obj.download_as_bytearray()
+    text_data = raw_bytes.decode("utf-8-sig", errors="ignore")
+
+    reader = csv.reader(io.StringIO(text_data))
+    rows = [r for r in reader if any(cell.strip() for cell in r)]
+    if not rows:
+        await update.message.reply_text("❌ ፋይሉ ባዶ ነው ወይም ሊነበብ አልቻለም።")
+        return
+
+    grade = context.user_data["target_grade"]
+    stream = context.user_data.get("target_stream")
+    section = context.user_data["target_section"]
+    s_key = section_key(grade, section, stream)
+
+    if mode == "each_subject_file":
+        subject = context.user_data["target_subject"]
+        if not can_edit_subject(user.id, grade, section, subject, stream):
             await update.message.reply_text(
-                "⚠️ No valid student names were found in that file.",
-                reply_markup=InlineKeyboardMarkup(kb),
+                f"❌ ለ *{s_key} - {subject}* ውጤት የማስገባት ስልጣን የለህም።",
+                parse_mode="Markdown",
             )
             return
 
-        added, skipped = await register_students_into_section(grade, stream, sec_code, parsed)
-        clear_input_states(context)
+        # ፋይሉ ከላይ ያሉትን የውጤት አምዶች/ቁጥሮች ይለያል (Name/Code ከተለየ በኋላ ያሉት score columns)
+        header = rows[0]
+        score_col_indices = []
+        for idx, col in enumerate(header):
+            c_low = col.strip().lower()
+            if c_low not in ("name", "student", "student_name", "code", "id", "no", "#"):
+                score_col_indices.append(idx)
 
-        summary_title = f"✅ File Processed ({len(added)} newly registered, {len(skipped)} already existed)"
-        text = format_roster_lines(grade, stream, sec_code, added, summary_title)
-        if skipped and not added:
-            text = f"ℹ️ All {len(skipped)} students in the file are already registered in Section {sec_code}."
+        parsed_entries = []
+        for r in rows[1:]:
+            if not r:
+                continue
+            ident = r[0].strip()
+            scores = []
+            for c_idx in score_col_indices:
+                if c_idx < len(r) and r[c_idx].strip() != "":
+                    try:
+                        scores.append(float(r[c_idx].strip()))
+                    except ValueError:
+                        scores.append(0.0)
+            parsed_entries.append({"ident": ident, "scores": scores})
 
-        kb = [
-            [InlineKeyboardButton("📋 View Full Section Roster", callback_data=f"adm_view_sec_{grade}_{stream}_{sec_code}")],
-            [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")],
+        num_exams = len(score_col_indices)
+        context.user_data["pending_subject_upload"] = {
+            "s_key": s_key,
+            "subject": subject,
+            "entries": parsed_entries,
+            "num_exams": num_exams,
+        }
+        context.user_data["state"] = "awaiting_exam_titles_in_order"
+
+        await update.message.reply_text(
+            f"✅ ፋይሉ ተነቧል (*{num_exams}* የውጤት አምዶች ተገኝተዋል)።\n"
+            f"እባክዎ የፈተና ርዕሶችን **በቅደም ተከተል (in order)** በኮማ (`,`) ለይተው ያስገቡ\n"
+            f"(ለምሳሌ: `Quiz 1, Mid Exam, Final Exam`):",
+            parse_mode="Markdown",
+        )
+        return
+
+    if mode == "homeroom_roster_file":
+        if not can_manage_section(user.id, grade, section, stream):
+            await update.message.reply_text(
+                f"❌ ለ *{s_key}* ሮስተር የማስገባት ስልጣን የለህም።", parse_mode="Markdown"
+            )
+            return
+
+        header = [h.strip() for h in rows[0]]
+        submitted_rows = []
+        for r in rows[1:]:
+            row_obj: Dict[str, Any] = {
+                "code": r[0].strip() if len(r) > 0 else "",
+                "name": r[1].strip() if len(r) > 1 else "",
+                "subjects": {},
+            }
+            for i in range(2, len(header)):
+                h_name = header[i]
+                if i < len(r) and r[i].strip() != "":
+                    try:
+                        val = float(r[i].strip())
+                        if h_name.lower() in ("total", "grand_total"):
+                            row_obj["total"] = val
+                        else:
+                            row_obj["subjects"][h_name] = val
+                    except ValueError:
+                        pass
+            submitted_rows.append(row_obj)
+
+        # በEach Subject ውጤቶች መሰረት ሮስተር በራሱ ይሰራል
+        auto_roster = build_auto_roster_from_subjects(grade, section, stream)
+        is_match, mismatches = compare_rosters(auto_roster, submitted_rows)
+
+        db.put(f"school_rosters/{s_key}/homeroom_roster", submitted_rows)
+        context.user_data.pop("upload_mode", None)
+
+        if is_match:
+            db.patch(
+                f"school_rosters/{s_key}",
+                {"status": "verified_matched", "updated_at": datetime.utcnow().isoformat()},
+            )
+            await update.message.reply_text(
+                f"✅ *ሮስተሩ ተመሳሳይ ሆኗል!* ({s_key})\n"
+                "በEach Subject ከተሰራው Auto Roster ጋር ሙሉ በሙሉ ይመሳሰላል፤ ውጤቱ ተረጋግጦ አድጓል።",
+                parse_mode="Markdown",
+            )
+        else:
+            db.patch(
+                f"school_rosters/{s_key}",
+                {"status": "mismatch_needs_verify", "updated_at": datetime.utcnow().isoformat()},
+            )
+            diff_preview = "\n".join(mismatches[:20])
+            await update.message.reply_text(
+                f"⚠️ *ልዩነት ወይም ክፍተት ተገኝቷል!* ({s_key})\n"
+                "ከEach Subject Auto Roster ጋር የማይመሳሰሉ ቦታዎች፦\n"
+                f"{diff_preview}\n\n"
+                "👉 እባክዎ ከላይ የተጠቀሱትን ቦታዎች *አረጋግጥ (Verify)* እና እንደገና አስተካክል።",
+                parse_mode="Markdown",
+            )
+
+
+async def handle_exam_titles_input(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, raw_titles: str
+) -> None:
+    pending = context.user_data.get("pending_subject_upload")
+    if not pending:
+        return
+
+    titles = [t.strip() for t in raw_titles.split(",") if t.strip()]
+    num_exams = pending["num_exams"]
+    if len(titles) != num_exams:
+        await update.message.reply_text(
+            f"⚠️ በፋይሉ ውስጥ *{num_exams}* የውጤት አምዶች አሉ፤ እባክዎ በትክክል *{num_exams}* ርዕሶችን በቅደም ተከተል በኮማ ለይተው ያስገቡ።",
+            parse_mode="Markdown",
+        )
+        return
+
+    s_key = pending["s_key"]
+    subject = pending["subject"]
+    entries = pending["entries"]
+
+    sec_meta = db.get(f"school_sections/{s_key}") or {}
+    students = sec_meta.get("students") or {}
+    name_to_code = {
+        str(info.get("name", "")).strip().lower(): str(code)
+        for code, info in students.items()
+    }
+
+    sec_results = db.get(f"school_results/{s_key}") or {"by_code": {}, "exam_titles": []}
+    by_code = sec_results.get("by_code") or {}
+    existing_titles = sec_results.get("exam_titles") or []
+
+    for t in titles:
+        if t not in existing_titles:
+            existing_titles.append(t)
+
+    unmatched = []
+    over_hundred_warnings = []
+
+    for item in entries:
+        ident = item["ident"]
+        code = ident if ident in students else name_to_code.get(ident.lower())
+        if not code:
+            unmatched.append(ident)
+            continue
+
+        by_code.setdefault(code, {"name": students[code].get("name", ""), "subjects": {}})
+        by_code[code]["subjects"].setdefault(subject, {})
+
+        for idx, title in enumerate(titles):
+            if idx < len(item["scores"]):
+                val = item["scores"][idx]
+                if val > 100:
+                    over_hundred_warnings.append(f"{students[code].get('name')} ({title}: {val})")
+                by_code[code]["subjects"][subject][title] = val
+
+    sec_results["by_code"] = by_code
+    sec_results["exam_titles"] = existing_titles
+    db.put(f"school_results/{s_key}", sec_results)
+
+    # Auto Roster በራሱ እንዲዘጋጅ ማድረግ
+    build_auto_roster_from_subjects(
+        context.user_data["target_grade"],
+        context.user_data["target_section"],
+        context.user_data.get("target_stream"),
+    )
+
+    context.user_data.pop("pending_subject_upload", None)
+    context.user_data.pop("upload_mode", None)
+    context.user_data.pop("state", None)
+
+    msg_lines = [
+        f"✅ *{subject}* ውጤቶች በ *{s_key}* ተመዝግበዋል፤ Auto Roster ተዘጋጅቷል።",
+        f"• የተመዘገቡ ርዕሶች: `{', '.join(titles)}`",
+    ]
+    if unmatched:
+        msg_lines.append(
+            f"⚠️ ያልተመዘገቡ/ያልተዛመዱ ስሞች: `{', '.join(unmatched[:15])}`"
+        )
+    if over_hundred_warnings:
+        msg_lines.append(
+            f"⚠️ ከ100 በላይ የሆኑ ውጤቶች ተስተውለዋል (በEdit Result መሰረዝ ይችላሉ): `{', '.join(over_hundred_warnings[:10])}`"
+        )
+
+    await update.message.reply_text("\n".join(msg_lines), parse_mode="Markdown")
+
+
+async def show_edit_result_titles_menu(
+    query, context: ContextTypes.DEFAULT_TYPE, s_key: str, subject: str
+) -> None:
+    """
+    የፈተና ርዕሶችን በInline Keyboard ያሳያል፤ እያንዳንዱን ታይትል ማስተካከል ወይም
+    ታይትሉንና በስሩ ያሉትን ውጤቶች በአንድ ጊዜ መሰረዝ (Delete Title & Scores) ይቻላል።
+    """
+    sec_results = db.get(f"school_results/{s_key}") or {}
+    by_code = sec_results.get("by_code") or {}
+
+    found_titles = []
+    for entry in by_code.values():
+        if isinstance(entry, dict):
+            s_map = (entry.get("subjects") or {}).get(subject) or {}
+            for t in s_map.keys():
+                if t not in found_titles:
+                    found_titles.append(t)
+
+    if not found_titles:
+        await query.edit_message_text(
+            f"ℹ️ በ *{s_key} - {subject}* ስር የተመዘገበ የፈተና ታይትል የለም።",
+            parse_mode="Markdown",
+        )
+        return
+
+    kb_rows = []
+    for idx, t in enumerate(found_titles):
+        kb_rows.append(
+            [
+                InlineKeyboardButton(
+                    f"✏️ Rename: {t}", callback_data=f"ed_t_ren:{s_key}:{subject}:{idx}"
+                ),
+                InlineKeyboardButton(
+                    f"🗑 Del Title+Scores: {t}",
+                    callback_data=f"ed_t_del:{s_key}:{subject}:{idx}",
+                ),
+            ]
+        )
+
+    context.user_data["edit_titles_list"] = found_titles
+    await query.edit_message_text(
+        f"🛠 *Edit Result ({s_key} - {subject})*\n"
+        "ርዕስ ለመቀየር *Rename* ወይም የተሳሳተ/ከ100 በላይ የሆነ ታይትልን ከውጤቶቹ ጋር ሙሉ በሙሉ ለማጥፋት *Del Title+Scores* ይጫኑ፦",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(kb_rows),
+    )
+
+
+async def handle_edit_title_name(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, new_title: str
+) -> None:
+    new_title = new_title.strip()
+    info = context.user_data.get("renaming_title_info")
+    if not info or not new_title:
+        return
+
+    s_key = info["s_key"]
+    subject = info["subject"]
+    old_title = info["old_title"]
+
+    sec_results = db.get(f"school_results/{s_key}") or {}
+    by_code = sec_results.get("by_code") or {}
+
+    for entry in by_code.values():
+        if isinstance(entry, dict):
+            s_map = (entry.get("subjects") or {}).get(subject)
+            if isinstance(s_map, dict) and old_title in s_map:
+                val = s_map.pop(old_title)
+                s_map[new_title] = val
+
+    titles_list = sec_results.get("exam_titles") or []
+    sec_results["exam_titles"] = [
+        new_title if t == old_title else t for t in titles_list
+    ]
+    sec_results["by_code"] = by_code
+    db.put(f"school_results/{s_key}", sec_results)
+
+    context.user_data.pop("renaming_title_info", None)
+    context.user_data.pop("state", None)
+
+    await update.message.reply_text(
+        f"✅ የፈተና ርዕስ ከ *{old_title}* ወደ *{new_title}* ተቀይሯል።",
+        parse_mode="Markdown",
+    )
+
+
+# ---------------------------------------------------------
+# 9. MANAGE CODE HANDLERS
+# ---------------------------------------------------------
+def manage_code_inline() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔍 Find Code", callback_data="mc_act:find")],
+            [
+                InlineKeyboardButton(
+                    "📋 View Section Codes", callback_data="mc_act:view_sec"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "🔄 Regenerate Code", callback_data="mc_act:regen"
+                )
+            ],
         ]
-        await send_long_text(update, text, InlineKeyboardMarkup(kb))
+    )
 
-    elif action == "upload_result_file":
+
+async def handle_find_code_query(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, query_text: str
+) -> None:
+    q = query_text.strip().lower()
+    sections = db.get("school_sections") or {}
+    matches = []
+
+    if isinstance(sections, dict):
+        for s_key, s_data in sections.items():
+            if not isinstance(s_data, dict):
+                continue
+            students = s_data.get("students") or {}
+            for code, st in students.items():
+                if not isinstance(st, dict):
+                    continue
+                name = str(st.get("name", ""))
+                if q in name.lower() or q == str(code).lower():
+                    matches.append((s_key, str(code), name))
+
+    context.user_data.pop("state", None)
+
+    if not matches:
+        await update.message.reply_text(
+            f"❌ `{query_text}` በሚል ስም ወይም ኮድ የተመዘገበ ተማሪ አልተገኘም።",
+            parse_mode="Markdown",
+        )
+        return
+
+    lines = [f"🔍 *የፍለጋ ውጤት ('{query_text}'):*"]
+    for s_key, code, name in matches[:25]:
+        lines.append(f"• *{name}* — `{code}` ({s_key})")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+# ---------------------------------------------------------
+# 10. MANAGE ADMIN HANDLERS (ROLES & SCOPES)
+# ---------------------------------------------------------
+def manage_admin_inline() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("➕ Add Admin", callback_data="ma_act:add")],
+            [InlineKeyboardButton("📋 View Admins", callback_data="ma_act:list")],
+            [InlineKeyboardButton("➖ Remove Admin", callback_data="ma_act:remove")],
+        ]
+    )
+
+
+def admin_role_choices_inline() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🏫 Director", callback_data="ma_role:director")],
+            [
+                InlineKeyboardButton(
+                    "📘 Subject Teacher", callback_data="ma_role:teacher"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "📌 Homeroom (ስምጠሪ)", callback_data="ma_role:homeroom"
+                )
+            ],
+        ]
+    )
+
+
+async def handle_add_admin_id(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, raw_id: str
+) -> None:
+    target_id_str = raw_id.strip()
+    if not target_id_str.isdigit():
+        await update.message.reply_text("⚠️ እባክዎ ትክክለኛ የTelegram User ID (ቁጥር ብቻ) ያስገቡ።")
+        return
+
+    context.user_data["pending_new_admin_id"] = int(target_id_str)
+    context.user_data.pop("state", None)
+
+    await update.message.reply_text(
+        f"👤 Target User ID: `{target_id_str}`\nየሚሰጠውን የስልጣን ደረጃ (Role) ይምረጡ፦",
+        parse_mode="Markdown",
+        reply_markup=admin_role_choices_inline(),
+    )
+
+
+async def handle_teacher_sections_input(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, sec_text: str
+) -> None:
+    """
+    ለምሳሌ: `A, B, C` ወይም `A-C`
+    """
+    raw = sec_text.strip().upper()
+    sections_list: List[str] = []
+
+    if "-" in raw and len(raw) == 3:
+        start_c, end_c = raw.split("-")
+        if start_c.isalpha() and end_c.isalpha() and ord(start_c) <= ord(end_c):
+            sections_list = [chr(c) for c in range(ord(start_c), ord(end_c) + 1)]
+
+    if not sections_list:
+        sections_list = [s.strip().upper() for s in raw.split(",") if s.strip()]
+
+    if not sections_list:
+        await update.message.reply_text("⚠️ እባክዎ ሴክሽን ያስገቡ (ለምሳሌ `A, B` ወይም `A-C`)።")
+        return
+
+    uid = context.user_data.pop("pending_new_admin_id")
+    grade = context.user_data.pop("pending_teacher_grade")
+    stream = context.user_data.pop("pending_teacher_stream", None)
+    subject = context.user_data.pop("pending_teacher_subject")
+    context.user_data.pop("state", None)
+
+    record = {
+        "user_id": uid,
+        "role": "teacher",
+        "grade": grade,
+        "stream": stream,
+        "subject": subject,
+        "sections": sections_list,
+        "assigned_by": update.effective_user.id,
+        "assigned_at": datetime.utcnow().isoformat(),
+    }
+    db.put(f"admins/{uid}", record)
+
+    await update.message.reply_text(
+        f"✅ *Subject Teacher* ተመድቧል!\n"
+        f"• User ID: `{uid}`\n"
+        f"• Grade: *{grade}* {f'({stream})' if stream else ''}\n"
+        f"• Subject: *{subject}*\n"
+        f"• Sections: *{', '.join(sections_list)}*",
+        parse_mode="Markdown",
+    )
+
+
+# ---------------------------------------------------------
+# 11. STATUS & BROADCAST HANDLERS
+# ---------------------------------------------------------
+async def show_system_status(query) -> None:
+    users = db.get("users") or {}
+    admins = db.get("admins") or {}
+    sections = db.get("school_sections") or {}
+
+    total_users = len(users) if isinstance(users, dict) else 0
+    total_admins = (len(admins) if isinstance(admins, dict) else 0) + (
+        1 if SUPER_ADMIN_ID else 0
+    )
+    total_sections = len(sections) if isinstance(sections, dict) else 0
+    total_students = 0
+    if isinstance(sections, dict):
+        for s in sections.values():
+            if isinstance(s, dict):
+                total_students += len(s.get("students") or {})
+
+    text = (
+        "📈 *የስርዓቱ ስታተስ (System Status)*\n"
+        "──────────────────────\n"
+        f"• የተመዘገቡ ተጠቃሚዎች: *{total_users}*\n"
+        f"• የተመዘገቡ ተማሪዎች: *{total_students}*\n"
+        f"• ሴክሽኖች: *{total_sections}*\n"
+        f"• አድሚኖች (Super Admin ጨምሮ): *{total_admins}*"
+    )
+    await query.edit_message_text(text, parse_mode="Markdown")
+
+
+async def handle_broadcast_send(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, broadcast_text: str
+) -> None:
+    context.user_data.pop("state", None)
+    users = db.get("users") or {}
+    if not isinstance(users, dict) or not users:
+        await update.message.reply_text("ℹ️ መልዕክት የሚላክላቸው ተጠቃሚዎች አልተገኙም።")
+        return
+
+    sent = 0
+    failed = 0
+    for uid_str in users.keys():
         try:
-            parsed_roster = parse_roster_scores_from_spreadsheet(raw_bytes, filename)
-        except Exception as e:
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resadd_sec_{grade}_{stream}_{sec_code}")]]
-            await update.message.reply_text(f"⚠️ Could not parse roster file: {e}", reply_markup=InlineKeyboardMarkup(kb))
-            return
-
-        report_text = apply_roster_file_to_section(grade, stream, sec_code, parsed_roster)
-        recompute_and_sync_top_lists()
-        clear_input_states(context)
-        kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_result")]]
-        await send_long_text(update, report_text, InlineKeyboardMarkup(kb))
-
-    elif action == "each_subject_file_upload":
-        sub_code = state["subject"]
-        try:
-            parsed_payload = parse_single_subject_file(raw_bytes, filename)
-        except Exception as e:
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_ressub_{grade}_{stream}_{sec_code}_{sub_code}")]]
-            await update.message.reply_text(f"⚠️ Could not parse subject file: {e}", reply_markup=InlineKeyboardMarkup(kb))
-            return
-
-        cols = parsed_payload.get("columns") or []
-        all_named = all(c.get("has_named_title") for c in cols)
-        if all_named and cols:
-            # Named exam titles already present in column headers: save directly without guessing
-            auto_titles = [c["header_label"] for c in cols]
-            report_text = apply_parsed_subject_file_with_titles(
-                grade, stream, sec_code, sub_code, parsed_payload, auto_titles
+            await context.bot.send_message(
+                chat_id=int(uid_str),
+                text=f"📢 *ማሳወቂያ:*\n\n{broadcast_text}",
+                parse_mode="Markdown",
             )
-            recompute_and_sync_top_lists()
-            clear_input_states(context)
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_result")]]
-            await send_long_text(update, report_text, InlineKeyboardMarkup(kb))
+            sent += 1
+        except Exception:
+            failed += 1
+
+    await update.message.reply_text(
+        f"✅ Broadcast ተጠናቋል።\n• የተላከላቸው: *{sent}*\n• ያልተላከላቸው: *{failed}*",
+        parse_mode="Markdown",
+    )
+
+
+# ---------------------------------------------------------
+# 12. QUIZ FLOW & MANAGE QUIZ ENTRY
+# ---------------------------------------------------------
+def get_quiz_questions(
+    grade: str, subject: str, stream: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    bank = db.get("quiz_bank") or DEFAULT_QUIZ_BANK
+    if grade in STREAM_GRADES:
+        st = stream if stream in STREAMS else "Natural Science"
+        subj_units = (
+            ((bank.get(grade) or {}).get(st) or {}).get(subject) or {}
+        )
+    else:
+        subj_units = ((bank.get(grade) or {}).get(subject)) or {}
+
+    questions: List[Dict[str, Any]] = []
+    if isinstance(subj_units, dict):
+        for q_list in subj_units.values():
+            if isinstance(q_list, list):
+                questions.extend(q_list)
+    return questions
+
+
+async def send_next_quiz_question(
+    update_or_query, context: ContextTypes.DEFAULT_TYPE, edit: bool = False
+) -> None:
+    session = context.user_data.get("quiz_session")
+    if not session:
+        return
+
+    idx = session["index"]
+    questions = session["questions"]
+    if idx >= len(questions):
+        score = session["score"]
+        total = len(questions)
+        uid = session["user_id"]
+        record = {
+            "grade": session["grade"],
+            "stream": session.get("stream"),
+            "subject": session["subject"],
+            "score": score,
+            "total": total,
+            "date": datetime.utcnow().isoformat(),
+        }
+        history = db.get(f"quiz_history/{uid}") or []
+        if not isinstance(history, list):
+            history = []
+        history.append(record)
+        db.put(f"quiz_history/{uid}", history)
+
+        context.user_data.pop("quiz_session", None)
+        summary = (
+            f"🏁 *Quiz ተጠናቋል!*\n"
+            f"• ትምህርት: *{session['subject']}* (Grade {session['grade']})\n"
+            f"• ውጤት: *{score} / {total}*"
+        )
+        if edit:
+            await update_or_query.edit_message_text(summary, parse_mode="Markdown")
         else:
-            # Numbers/unlabeled columns: require explicit ordered titles from the admin
-            context.user_data["adm_state"] = {
-                "action": "each_subject_ordered_titles",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-                "subject": sub_code,
-                "parsed_payload": parsed_payload,
-            }
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_ressub_{grade}_{stream}_{sec_code}_{sub_code}")]]
-            await update.message.reply_text(
-                _format_columns_prompt(parsed_payload, sub_code),
-                reply_markup=InlineKeyboardMarkup(kb),
-            )
-
-
-async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.message.text:
+            await update_or_query.message.reply_text(summary, parse_mode="Markdown")
         return
 
-    if ADMIN_CHAT_ID and str(update.message.chat_id) == str(ADMIN_CHAT_ID):
-        if update.message.reply_to_message:
-            await handle_admin_group_reply(update, context)
-        return
+    q_item = questions[idx]
+    buttons = []
+    for opt_i, opt_txt in enumerate(q_item.get("options", [])):
+        buttons.append(
+            [InlineKeyboardButton(opt_txt, callback_data=f"qz_ans:{idx}:{opt_i}")]
+        )
 
-    chat_id = update.effective_chat.id if update.effective_chat else None
-    raw_text = update.message.text.strip()
-    await delete_user_message(update)
+    text = f"❓ *ጥያቄ {idx + 1}/{len(questions)}:*\n{q_item.get('q')}"
+    if edit:
+        await update_or_query.edit_message_text(
+            text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(buttons)
+        )
+    else:
+        await update_or_query.message.reply_text(
+            text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(buttons)
+        )
 
-    # 1) Custom question count input in Quiz
-    if context.user_data.get("waiting_for_custom_count"):
-        total_available = context.user_data.get("available_total", 0)
-        if not raw_text.isdigit() or int(raw_text) <= 0:
-            if chat_id:
-                await cleanup_prompt_message(context, chat_id)
-            keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="back_to_qcount")]]
-            sent = await update.message.reply_text(
-                TEXTS["invalid_number"].format(total_available),
-                reply_markup=InlineKeyboardMarkup(keyboard),
+
+# ---------------------------------------------------------
+# 13. CENTRAL CALLBACK QUERY ROUTER
+# ---------------------------------------------------------
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    data = query.data or ""
+    parts = data.split(":")
+    head = parts[0]
+
+    # Quiz flow callbacks
+    if head == "qz_grade":
+        grade = parts[1]
+        if grade in STREAM_GRADES:
+            await query.edit_message_text(
+                f"🎓 Grade *{grade}* — Stream ይምረጡ፦",
+                parse_mode="Markdown",
+                reply_markup=stream_inline_keyboard("qz_stream", grade),
             )
-            context.user_data["prompt_msg_id"] = sent.message_id
-            return
-
-        requested = int(raw_text)
-        if requested > total_available:
-            notice = TEXTS["exceed_max_capped"].format(total_available, total_available)
-            await start_quiz_session(update, context, total_available, prefix_notice=notice)
         else:
-            await start_quiz_session(update, context, requested)
-        return
-
-    # 2) 4-digit student code input in Result
-    if context.user_data.get("waiting_for_student_code"):
-        ctx_info = context.user_data.get("waiting_for_student_code") or {}
-        grade = ctx_info.get("grade")
-        sec_code = ctx_info.get("section")
-        mode = ctx_info.get("mode", "all")
-
-        if not (raw_text.isdigit() and len(raw_text) == 4):
-            if chat_id:
-                await cleanup_prompt_message(context, chat_id)
-            back_cb = f"res_mode_each_{grade}_{ctx_info.get('stream', 'general')}_{sec_code}" if mode == "each" else f"res_sec_{grade}_{ctx_info.get('stream', 'general')}_{sec_code}"
-            keyboard = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=back_cb)]]
-            sent = await update.message.reply_text(
-                TEXTS["invalid_4digit_code"],
-                reply_markup=InlineKeyboardMarkup(keyboard),
-            )
-            context.user_data["prompt_msg_id"] = sent.message_id
-            return
-
-        await lookup_and_show_student_result(update, context, raw_text)
-        return
-
-    # 3) Feedback input from About Us
-    if context.user_data.get("waiting_for_feedback"):
-        context.user_data.pop("waiting_for_feedback", None)
-        if chat_id:
-            await cleanup_prompt_message(context, chat_id)
-        await forward_feedback_to_admin_chat(update, context, raw_text)
-        return
-
-    # 4) Support question/issue input from Support
-    if context.user_data.get("waiting_for_support"):
-        context.user_data.pop("waiting_for_support", None)
-        if chat_id:
-            await cleanup_prompt_message(context, chat_id)
-        await forward_support_to_admin_chat(update, context, raw_text)
-        return
-
-    # 5) Admin Manage Section & Manage Result text states
-    adm_state = context.user_data.get("adm_state")
-    if isinstance(adm_state, dict) and is_authorized_admin(update.effective_user):
-        action = adm_state.get("action")
-
-        if action == "add_section_label":
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            sec_label = re.sub(r"[^A-Z0-9\-]", "", raw_text.upper())
-            if not sec_label:
-                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_sec_add")]]
-                await update.message.reply_text("⚠️ Please enter a valid section letter/label (e.g., A, B, C):", reply_markup=InlineKeyboardMarkup(kb))
-                return
-
-            sec_path = get_section_db_path(grade, stream, sec_label)
-            existing = db_get(sec_path)
-            clear_input_states(context)
-            st_tag = stream if grade in ("11", "12") else "general"
-            kb = [
-                [InlineKeyboardButton(f"➕ Add Students to {sec_label}", callback_data=f"adm_stuadd_sec_{grade}_{st_tag}_{sec_label}")],
-                [InlineKeyboardButton("➕ Add Another Section", callback_data=f"adm_secadd_g_{grade}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")],
-            ]
-            if isinstance(existing, dict):
-                await update.message.reply_text(
-                    f"ℹ️ Section {sec_label} (Grade {grade} • {stream_display_label(grade, stream)}) already exists!",
-                    reply_markup=InlineKeyboardMarkup(kb),
-                )
-            else:
-                db_put(
-                    sec_path,
-                    {
-                        "label": sec_label,
-                        "grade": grade,
-                        "stream": st_tag,
-                        "created_at": datetime.utcnow().isoformat(),
-                    },
-                )
-                await update.message.reply_text(
-                    f"✅ Section {sec_label} created for Grade {grade} ({stream_display_label(grade, stream)})!",
-                    reply_markup=InlineKeyboardMarkup(kb),
-                )
-            return
-
-        if action == "rename_section":
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            old_sec = adm_state["old_section"]
-            new_sec = re.sub(r"[^A-Z0-9\-]", "", raw_text.upper())
-            if not new_sec:
-                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_secedit_sec_{grade}_{stream}_{old_sec}")]]
-                await update.message.reply_text("⚠️ Invalid section label. Enter letters/numbers (e.g., A, B):", reply_markup=InlineKeyboardMarkup(kb))
-                return
-
-            old_path = get_section_db_path(grade, stream, old_sec)
-            new_path = get_section_db_path(grade, stream, new_sec)
-            old_data = db_get(old_path) or {}
-            old_data["label"] = new_sec
-            db_put(new_path, old_data)
-            if new_sec != old_sec:
-                db_delete(old_path)
-            clear_input_states(context)
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")]]
-            await update.message.reply_text(
-                f"✅ Section renamed from {old_sec} to {new_sec}!",
-                reply_markup=InlineKeyboardMarkup(kb),
-            )
-            return
-
-        if action == "add_students_bulk":
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            sec_code = adm_state["section"]
-            parsed = parse_students_from_text(raw_text)
-            if not parsed:
-                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuadd_sec_{grade}_{stream}_{sec_code}")]]
-                await update.message.reply_text("⚠️ Could not find valid student names. Please try again:", reply_markup=InlineKeyboardMarkup(kb))
-                return
-
-            added, skipped = await register_students_into_section(grade, stream, sec_code, parsed)
-            clear_input_states(context)
-            title = f"✅ Registered {len(added)} New Student(s) ({len(skipped)} already existed)"
-            text = format_roster_lines(grade, stream, sec_code, added, title)
-            if skipped and not added:
-                text = f"ℹ️ All {len(skipped)} student(s) are already registered in Section {sec_code}."
-
-            kb = [
-                [InlineKeyboardButton("📋 View Full Section Roster", callback_data=f"adm_view_sec_{grade}_{stream}_{sec_code}")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_section")],
-            ]
-            await send_long_text(update, text, InlineKeyboardMarkup(kb))
-            return
-
-        if action == "add_single_student_name":
-            norm_name = normalize_student_name(raw_text)
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            sec_code = adm_state["section"]
-            if len(norm_name) < 2:
-                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuadd_sec_{grade}_{stream}_{sec_code}")]]
-                await update.message.reply_text("⚠️ Please enter a valid full name:", reply_markup=InlineKeyboardMarkup(kb))
-                return
-
-            context.user_data["adm_state"] = {
-                "action": "add_single_student_sex",
-                "grade": grade,
-                "stream": stream,
-                "section": sec_code,
-                "student_name": norm_name,
-            }
+            subjects = get_subjects_for(grade)
             kb = [
                 [
-                    InlineKeyboardButton("♂️ Male (M)", callback_data="adm_singlesex_M"),
-                    InlineKeyboardButton("♀️ Female (F)", callback_data="adm_singlesex_F"),
-                ],
-                [InlineKeyboardButton("⏭ Skip (Optional)", callback_data="adm_singlesex_SKIP")],
-                [InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuadd_sec_{grade}_{stream}_{sec_code}")],
+                    InlineKeyboardButton(
+                        s, callback_data=f"qz_subj:{grade}:NONE:{i}"
+                    )
+                ]
+                for i, s in enumerate(subjects)
             ]
-            await update.message.reply_text(
-                f"👤 Student: {norm_name}\n\nSelect Sex (optional):",
+            context.user_data["qz_subj_list"] = subjects
+            await query.edit_message_text(
+                f"📘 Grade *{grade}* — ትምህርት ይምረጡ፦",
+                parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup(kb),
             )
-            return
-
-        if action == "search_student_to_edit":
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            sec_code = adm_state["section"]
-            query_norm = normalize_student_name(raw_text)
-            sec_obj = db_get(get_section_db_path(grade, stream, sec_code)) or {}
-            students_map = sec_obj.get("students") if isinstance(sec_obj.get("students"), dict) else {}
-
-            matches: list[tuple[str, dict]] = []
-            for code_k, stu_v in students_map.items():
-                if not isinstance(stu_v, dict):
-                    continue
-                s_name = normalize_student_name(stu_v.get("name", ""))
-                if query_norm == str(code_k) or query_norm in s_name:
-                    matches.append((str(code_k), stu_v))
-
-            kb: list[list[InlineKeyboardButton]] = []
-            if not matches:
-                kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuedit_sec_{grade}_{stream}_{sec_code}")])
-                await update.message.reply_text(
-                    f"⚠️ No student matching '{raw_text}' found in Section {sec_code}. Try another name or 4-digit code:",
-                    reply_markup=InlineKeyboardMarkup(kb),
-                )
-                return
-
-            for code_k, stu_v in matches[:10]:
-                label = f"{stu_v.get('name')} (🔑 {code_k})"
-                kb.append([InlineKeyboardButton(label[:64], callback_data=f"adm_stupick_{grade}_{stream}_{sec_code}_{code_k}")])
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stuedit_sec_{grade}_{stream}_{sec_code}")])
-            await update.message.reply_text("🔍 Select a student to edit:", reply_markup=InlineKeyboardMarkup(kb))
-            return
-
-        if action == "edit_student_name":
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            sec_code = adm_state["section"]
-            stu_code = adm_state["code"]
-            norm_name = normalize_student_name(raw_text)
-            if len(norm_name) < 2:
-                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stupick_{grade}_{stream}_{sec_code}_{stu_code}")]]
-                await update.message.reply_text("⚠️ Please enter a valid full name:", reply_markup=InlineKeyboardMarkup(kb))
-                return
-
-            db_patch(f"{get_section_db_path(grade, stream, sec_code)}/students/{stu_code}", {"name": norm_name})
-            clear_input_states(context)
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_stupick_{grade}_{stream}_{sec_code}_{stu_code}")]]
-            await update.message.reply_text(
-                f"✅ Student name updated to: {norm_name}",
-                reply_markup=InlineKeyboardMarkup(kb),
-            )
-            return
-
-        # --- Each Subject File: Required Ordered Exam Titles ---
-        if action == "each_subject_ordered_titles":
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            sec_code = adm_state["section"]
-            sub_code = adm_state["subject"]
-            parsed_payload = adm_state["parsed_payload"]
-            cols = parsed_payload.get("columns") or []
-
-            raw_titles = [t.strip() for t in re.split(r"[,\n]+", raw_text) if t.strip()]
-            if len(raw_titles) < len(cols):
-                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_ressub_{grade}_{stream}_{sec_code}_{sub_code}")]]
-                await update.message.reply_text(
-                    f"⚠️ Found {len(cols)} mark column(s), but received {len(raw_titles)} title(s). "
-                    f"Please enter {len(cols)} exam title(s) IN ORDER:",
-                    reply_markup=InlineKeyboardMarkup(kb),
-                )
-                return
-
-            report_text = apply_parsed_subject_file_with_titles(
-                grade, stream, sec_code, sub_code, parsed_payload, raw_titles[: len(cols)]
-            )
-            recompute_and_sync_top_lists()
-            clear_input_states(context)
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_result")]]
-            await send_long_text(update, report_text, InlineKeyboardMarkup(kb))
-            return
-
-        # --- Edit Result: Search Student ---
-        if action == "edit_result_search":
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            sec_code = adm_state["section"]
-            query_norm = normalize_student_name(raw_text)
-
-            res_sec = ensure_result_section_initialized(grade, stream, sec_code)
-            res_students = res_sec.get("students") if isinstance(res_sec.get("students"), dict) else {}
-
-            matches: list[tuple[str, dict]] = []
-            for code_k, stu_v in res_students.items():
-                if not isinstance(stu_v, dict):
-                    continue
-                s_name = normalize_student_name(stu_v.get("name", ""))
-                if query_norm == str(code_k) or query_norm in s_name:
-                    matches.append((str(code_k), stu_v))
-
-            kb: list[list[InlineKeyboardButton]] = []
-            if not matches:
-                kb.append([InlineKeyboardButton("📋 All Students (List All)", callback_data=f"adm_resed_allstu_{grade}_{stream}_{sec_code}")])
-                kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resedit_sec_{grade}_{stream}_{sec_code}")])
-                await update.message.reply_text(f"⚠️ No student matching '{raw_text}' found. Try again or tap All Students:", reply_markup=InlineKeyboardMarkup(kb))
-                return
-
-            for code_k, stu_v in matches[:10]:
-                lbl = f"{stu_v.get('name')} (🔑 {code_k})"
-                kb.append([InlineKeyboardButton(lbl[:64], callback_data=f"adm_resedstu_{grade}_{stream}_{sec_code}_{code_k}")])
-            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resedit_sec_{grade}_{stream}_{sec_code}")])
-            await update.message.reply_text("🔍 Select a student to edit results:", reply_markup=InlineKeyboardMarkup(kb))
-            return
-
-        # --- Edit Result: Update or Delete Score under a Specific Exam Title ---
-        if action == "edit_title_student_score":
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            sec_code = adm_state["section"]
-            sub_code = adm_state["subject"]
-            t_key = adm_state["title_key"]
-            t_label = adm_state["title_label"]
-            stu_code = adm_state["student_code"]
-
-            stu_path = f"{get_result_section_db_path(grade, sec_code)}/students/{stu_code}"
-            stu_obj = db_get(stu_path) or {}
-            subjs = dict(stu_obj.get("subjects") if isinstance(stu_obj.get("subjects"), dict) else {})
-            cur_sub = dict(subjs.get(sub_code)) if isinstance(subjs.get(sub_code), dict) else {}
-            assessments = dict(cur_sub.get("assessments")) if isinstance(cur_sub.get("assessments"), dict) else {}
-
-            if raw_text.lower() == "delete":
-                assessments.pop(t_key, None)
-                cur_sub["assessments"] = assessments
-                vals = [float(a["score"]) for a in assessments.values() if isinstance(a, dict) and isinstance(a.get("score"), (int, float))]
-                if vals:
-                    cur_sub["score"] = round(sum(vals), 2)
-                    subjs[sub_code] = cur_sub
-                else:
-                    subjs.pop(sub_code, None)
-                stu_obj["subjects"] = subjs
-                recompute_student_average_from_subjects(stu_obj)
-                db_patch(stu_path, {"subjects": subjs, "average": stu_obj.get("average")})
-                recompute_and_sync_top_lists()
-                clear_input_states(context)
-                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resed_tlist_{grade}_{stream}_{sec_code}_{sub_code}_{t_key}")]]
-                await update.message.reply_text(f"✅ Removed '{t_label}' score.", reply_markup=InlineKeyboardMarkup(kb))
-                return
-
-            try:
-                new_sc = float(raw_text)
-            except ValueError:
-                await update.message.reply_text("⚠️ Enter a valid numeric score (or type 'delete' to remove):")
-                return
-
-            assessments[t_key] = {"exam": t_label, "score": new_sc}
-            cur_sub["assessments"] = assessments
-            vals = [float(a["score"]) for a in assessments.values() if isinstance(a, dict) and isinstance(a.get("score"), (int, float))]
-            cur_sub["score"] = round(sum(vals), 2) if vals else new_sc
-            subjs[sub_code] = cur_sub
-            stu_obj["subjects"] = subjs
-            recompute_student_average_from_subjects(stu_obj)
-
-            db_patch(stu_path, {"subjects": subjs, "average": stu_obj.get("average")})
-            recompute_and_sync_top_lists()
-            clear_input_states(context)
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resed_tlist_{grade}_{stream}_{sec_code}_{sub_code}_{t_key}")]]
-            await update.message.reply_text(f"✅ Updated '{t_label}' score to {new_sc}.", reply_markup=InlineKeyboardMarkup(kb))
-            return
-
-        # --- Edit Result: Rename Exam Title ---
-        if action == "rename_exam_title":
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            sec_code = adm_state["section"]
-            sub_code = adm_state["subject"]
-            t_key = adm_state["title_key"]
-            new_title = raw_text
-
-            res_path = get_result_section_db_path(grade, sec_code)
-            exam_cat = db_get(f"{res_path}/subject_exams/{sub_code}") or {}
-            if not isinstance(exam_cat, dict):
-                exam_cat = {}
-            exam_cat[t_key] = {"title": new_title}
-            db_patch(f"{res_path}/subject_exams/{sub_code}", exam_cat)
-
-            res_students = db_get(f"{res_path}/students") or {}
-            if isinstance(res_students, dict):
-                for code_k, stu_v in res_students.items():
-                    if not isinstance(stu_v, dict):
-                        continue
-                    subjs = stu_v.get("subjects")
-                    if isinstance(subjs, dict) and isinstance(subjs.get(sub_code), dict):
-                        s_entry = dict(subjs[sub_code])
-                        assessments = s_entry.get("assessments")
-                        if isinstance(assessments, dict) and isinstance(assessments.get(t_key), dict):
-                            a_item = dict(assessments[t_key])
-                            a_item["exam"] = new_title
-                            assessments[t_key] = a_item
-                            s_entry["assessments"] = assessments
-                        if _slugify_exam_key(str(s_entry.get("exam", ""))) == t_key:
-                            s_entry["exam"] = new_title
-                        db_patch(f"{res_path}/students/{code_k}/subjects/{sub_code}", s_entry)
-
-            clear_input_states(context)
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resed_tact_{grade}_{stream}_{sec_code}_{sub_code}_{t_key}")]]
-            await update.message.reply_text(f"✅ Exam title updated to: {new_title}", reply_markup=InlineKeyboardMarkup(kb))
-            return
-
-        # --- Edit Result: Update or Delete Subject Score ---
-        if action == "edit_student_subject_score":
-            grade = adm_state["grade"]
-            stream = adm_state["stream"]
-            sec_code = adm_state["section"]
-            stu_code = adm_state["student_code"]
-            sub_code = adm_state["subject"]
-
-            stu_path = f"{get_result_section_db_path(grade, sec_code)}/students/{stu_code}"
-            stu_obj = db_get(stu_path) or {}
-            subjs = dict(stu_obj.get("subjects") if isinstance(stu_obj.get("subjects"), dict) else {})
-
-            if raw_text.lower() == "delete":
-                subjs.pop(sub_code, None)
-                stu_obj["subjects"] = subjs
-                recompute_student_average_from_subjects(stu_obj)
-                db_patch(stu_path, {"subjects": subjs, "average": stu_obj.get("average")})
-                recompute_and_sync_top_lists()
-                clear_input_states(context)
-                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resedstu_{grade}_{stream}_{sec_code}_{stu_code}")]]
-                await update.message.reply_text("✅ Subject score deleted.", reply_markup=InlineKeyboardMarkup(kb))
-                return
-
-            try:
-                new_sc = float(raw_text)
-            except ValueError:
-                await update.message.reply_text("⚠️ Enter a valid number (or type 'delete' to remove):")
-                return
-
-            existing_entry = subjs.get(sub_code)
-            if isinstance(existing_entry, dict):
-                existing_entry["score"] = new_sc
-                subjs[sub_code] = existing_entry
-            else:
-                subjs[sub_code] = new_sc
-
-            stu_obj["subjects"] = subjs
-            recompute_student_average_from_subjects(stu_obj)
-            db_patch(stu_path, {"subjects": subjs, "average": stu_obj.get("average")})
-            recompute_and_sync_top_lists()
-            clear_input_states(context)
-            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_resedstu_{grade}_{stream}_{sec_code}_{stu_code}")]]
-            await update.message.reply_text(f"✅ Score updated to {new_sc}.", reply_markup=InlineKeyboardMarkup(kb))
-            return
-
-
-# ==========================================
-# 12. MAIN ENTRY POINT
-# ==========================================
-def main():
-    seed_initial_questions_if_empty()
-    threading.Thread(target=run_web_server, daemon=True).start()
-
-    token = os.environ.get("BOT_TOKEN")
-    if not token:
-        print("Error: BOT_TOKEN environment variable not set.")
         return
 
-    app = ApplicationBuilder().token(token).build()
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("admin", cmd_admin))
-    app.add_handler(MessageHandler(filters.Document.ALL, handle_document_messages))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_messages))
-    app.add_handler(CallbackQueryHandler(handle_callbacks))
+    if head == "qz_stream":
+        grade, stream = parts[1], parts[2]
+        subjects = get_subjects_for(grade, stream)
+        st_code = "NS" if stream == "Natural Science" else "SS"
+        kb = [
+            [
+                InlineKeyboardButton(
+                    s, callback_data=f"qz_subj:{grade}:{st_code}:{i}"
+                )
+            ]
+            for i, s in enumerate(subjects)
+        ]
+        context.user_data["qz_subj_list"] = subjects
+        await query.edit_message_text(
+            f"📘 Grade *{grade}* ({stream}) — ትምህርት ይምረጡ፦",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
 
-    print("FAF Quiz Bot (Student Portal + Admin Dashboard, Manage Section & Manage Result) is running...")
-    app.run_polling()
+    if head == "qz_subj":
+        grade, st_code, idx_s = parts[1], parts[2], int(parts[3])
+        stream = (
+            "Natural Science"
+            if st_code == "NS"
+            else ("Social Science" if st_code == "SS" else None)
+        )
+        subjects = context.user_data.get("qz_subj_list") or get_subjects_for(
+            grade, stream
+        )
+        subject = subjects[idx_s]
+        questions = get_quiz_questions(grade, subject, stream)
+        if not questions:
+            await query.edit_message_text(
+                f"ℹ️ ለ *{subject}* (Grade {grade}) የተዘጋጁ ጥያቄዎች በቅርቡ ይታከላሉ።",
+                parse_mode="Markdown",
+            )
+            return
+
+        context.user_data["quiz_session"] = {
+            "user_id": user.id,
+            "grade": grade,
+            "stream": stream,
+            "subject": subject,
+            "questions": questions,
+            "index": 0,
+            "score": 0,
+        }
+        await send_next_quiz_question(query, context, edit=True)
+        return
+
+    if head == "qz_ans":
+        session = context.user_data.get("quiz_session")
+        if not session:
+            return
+        q_idx, chosen = int(parts[1]), int(parts[2])
+        q_item = session["questions"][q_idx]
+        if chosen == int(q_item.get("ans", 0)):
+            session["score"] += 1
+        session["index"] += 1
+        await send_next_quiz_question(query, context, edit=True)
+        return
+
+    # Student Result callbacks
+    if head == "res_mode":
+        mode = parts[1]
+        if mode == "quiz_hist":
+            hist = db.get(f"quiz_history/{user.id}") or []
+            if not hist:
+                await query.edit_message_text("ℹ️ እስካሁን የተመዘገበ Quiz ታሪክ የለም።")
+                return
+            lines = ["🕒 *የQuiz ታሪክ (Last 10):*"]
+            for h in hist[-10:]:
+                lines.append(
+                    f"• Grade {h.get('grade')} - {h.get('subject')}: *{h.get('score')}/{h.get('total')}*"
+                )
+            await query.edit_message_text("\n".join(lines), parse_mode="Markdown")
+        elif mode == "grade_res":
+            await query.edit_message_text(
+                "🎓 የክፍል ውጤት ለማየት ክፍል ይምረጡ፦",
+                parse_mode="Markdown",
+                reply_markup=grade_inline_keyboard("res_grade"),
+            )
+        return
+
+    if head == "res_grade":
+        grade = parts[1]
+        context.user_data["res_grade"] = grade
+        if grade in STREAM_GRADES:
+            await query.edit_message_text(
+                f"🎓 Grade *{grade}* — Stream ይምረጡ፦",
+                parse_mode="Markdown",
+                reply_markup=stream_inline_keyboard("res_stream", grade),
+            )
+        else:
+            context.user_data["res_stream"] = None
+            context.user_data["res_section"] = "A"
+            context.user_data["state"] = "awaiting_student_code_for_result"
+            await query.edit_message_text(
+                f"🔢 Grade *{grade}* — የ4-digit ኮድዎን ያስገቡ፦",
+                parse_mode="Markdown",
+            )
+        return
+
+    if head == "res_stream":
+        grade, stream = parts[1], parts[2]
+        context.user_data["res_grade"] = grade
+        context.user_data["res_stream"] = stream
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"Section {sec}", callback_data=f"res_sec:{sec}"
+                    )
+                    for sec in ("A", "B", "C", "D")
+                ]
+            ]
+        )
+        await query.edit_message_text(
+            f"🏫 Grade *{grade}* ({stream}) — ሴክሽን ይምረጡ፦",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
+        return
+
+    if head == "res_sec":
+        context.user_data["res_section"] = parts[1]
+        context.user_data["state"] = "awaiting_student_code_for_result"
+        await query.edit_message_text(
+            "🔢 የ4-digit ኮድዎን ያስገቡ፦", parse_mode="Markdown"
+        )
+        return
+
+    # Admin Dashboard menu callbacks
+    if head == "adm_menu":
+        if not is_any_admin(user.id):
+            await query.edit_message_text("❌ የAdmin መዳረሻ የለህም።")
+            return
+        section_choice = parts[1]
+
+        if section_choice == "result":
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "📤 Upload Each Subject (File)",
+                            callback_data="mr_act:up_subj",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "📥 Upload Homeroom Roster (File)",
+                            callback_data="mr_act:up_roster",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "✏️ Edit Result / Del Title+Scores",
+                            callback_data="mr_act:edit_res",
+                        )
+                    ],
+                ]
+            )
+            await query.edit_message_text(
+                "📊 *Manage Result*",
+                parse_mode="Markdown",
+                reply_markup=kb,
+            )
+        elif section_choice == "code":
+            await query.edit_message_text(
+                "🔢 *Manage Code*",
+                parse_mode="Markdown",
+                reply_markup=manage_code_inline(),
+            )
+        elif section_choice == "admin":
+            if not can_manage_admins(user.id):
+                await query.edit_message_text("❌ Manage Admin ስልጣን የለህም።")
+                return
+            await query.edit_message_text(
+                "👥 *Manage Admin*",
+                parse_mode="Markdown",
+                reply_markup=manage_admin_inline(),
+            )
+        elif section_choice == "status":
+            await show_system_status(query)
+        elif section_choice == "broadcast":
+            if not is_director(user.id):
+                await query.edit_message_text("❌ Broadcast ስልጣን የለህም።")
+                return
+            context.user_data["state"] = "awaiting_broadcast_message"
+            await query.edit_message_text(
+                "📢 ለተጠቃሚዎች የሚላከውን የBroadcast መልዕክት ይጻፉ፦",
+                parse_mode="Markdown",
+            )
+        elif section_choice == "quiz":
+            await query.edit_message_text(
+                "📚 *Manage Quiz*\nየQuiz ጥያቄ ባንክ አስተዳደር (በመጨረሻው የQuiz ዝርዝር ቅደም ተከተል ዝግጁ ነው)።",
+                parse_mode="Markdown",
+            )
+        elif section_choice == "section":
+            await query.edit_message_text(
+                "🏫 *Manage Section*\nሴክሽኖችና የተማሪ ምዝገባ በ `school_sections` ይተዳደራሉ።",
+                parse_mode="Markdown",
+            )
+        return
+
+    # Manage Result sub-flows
+    if head == "mr_act":
+        act = parts[1]
+        context.user_data["mr_action"] = act
+        await query.edit_message_text(
+            "🎓 ክፍል ይምረጡ፦",
+            reply_markup=grade_inline_keyboard("mr_grade"),
+        )
+        return
+
+    if head == "mr_grade":
+        grade = parts[1]
+        context.user_data["target_grade"] = grade
+        if grade in STREAM_GRADES:
+            await query.edit_message_text(
+                f"🎓 Grade *{grade}* — Stream ይምረጡ፦",
+                parse_mode="Markdown",
+                reply_markup=stream_inline_keyboard("mr_stream", grade),
+            )
+        else:
+            context.user_data["target_stream"] = None
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            f"Sec {s}", callback_data=f"mr_sec:{s}"
+                        )
+                        for s in ("A", "B", "C", "D")
+                    ]
+                ]
+            )
+            await query.edit_message_text(
+                f"🏫 Grade *{grade}* — ሴክሽን ይምረጡ፦",
+                parse_mode="Markdown",
+                reply_markup=kb,
+            )
+        return
+
+    if head == "mr_stream":
+        grade, stream = parts[1], parts[2]
+        context.user_data["target_grade"] = grade
+        context.user_data["target_stream"] = stream
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"Sec {s}", callback_data=f"mr_sec:{s}"
+                    )
+                    for s in ("A", "B", "C", "D")
+                ]
+            ]
+        )
+        await query.edit_message_text(
+            f"🏫 Grade *{grade}* ({stream}) — ሴክሽን ይምረጡ፦",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
+        return
+
+    if head == "mr_sec":
+        sec = parts[1]
+        context.user_data["target_section"] = sec
+        grade = context.user_data["target_grade"]
+        stream = context.user_data.get("target_stream")
+        act = context.user_data.get("mr_action")
+
+        if act == "up_roster":
+            context.user_data["upload_mode"] = "homeroom_roster_file"
+            await query.edit_message_text(
+                f"📥 ለ *{section_key(grade, sec, stream)}* የRoster ፋይል (`.csv`) ይላኩ፦",
+                parse_mode="Markdown",
+            )
+            return
+
+        subjects = get_subjects_for(grade, stream)
+        context.user_data["mr_subj_list"] = subjects
+        kb = [
+            [InlineKeyboardButton(subj, callback_data=f"mr_subj:{i}")]
+            for i, subj in enumerate(subjects)
+        ]
+        await query.edit_message_text(
+            f"📘 *{section_key(grade, sec, stream)}* — ትምህርት ይምረጡ፦",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    if head == "mr_subj":
+        idx = int(parts[1])
+        subjects = context.user_data.get("mr_subj_list") or []
+        subject = subjects[idx]
+        context.user_data["target_subject"] = subject
+        grade = context.user_data["target_grade"]
+        stream = context.user_data.get("target_stream")
+        sec = context.user_data["target_section"]
+        s_key = section_key(grade, sec, stream)
+        act = context.user_data.get("mr_action")
+
+        if not can_edit_subject(user.id, grade, sec, subject, stream):
+            await query.edit_message_text(
+                f"❌ ለ *{s_key} - {subject}* የመስራት ገደብ/ስልጣን የለህም።",
+                parse_mode="Markdown",
+            )
+            return
+
+        if act == "up_subj":
+            context.user_data["upload_mode"] = "each_subject_file"
+            await query.edit_message_text(
+                f"📤 ለ *{s_key} - {subject}* የውጤት ፋይል (`.csv`) ይላኩ፦",
+                parse_mode="Markdown",
+            )
+        elif act == "edit_res":
+            await show_edit_result_titles_menu(query, context, s_key, subject)
+        return
+
+    if head == "ed_t_ren":
+        s_key, subject, t_idx = parts[1], parts[2], int(parts[3])
+        t_list = context.user_data.get("edit_titles_list") or []
+        old_title = t_list[t_idx]
+        context.user_data["renaming_title_info"] = {
+            "s_key": s_key,
+            "subject": subject,
+            "old_title": old_title,
+        }
+        context.user_data["state"] = "awaiting_edit_title_name"
+        await query.edit_message_text(
+            f"✏️ የ *{old_title}* አዲሱን ስም ይጻፉ፦", parse_mode="Markdown"
+        )
+        return
+
+    if head == "ed_t_del":
+        s_key, subject, t_idx = parts[1], parts[2], int(parts[3])
+        t_list = context.user_data.get("edit_titles_list") or []
+        target_title = t_list[t_idx]
+
+        sec_results = db.get(f"school_results/{s_key}") or {}
+        by_code = sec_results.get("by_code") or {}
+
+        for entry in by_code.values():
+            if isinstance(entry, dict):
+                s_map = (entry.get("subjects") or {}).get(subject)
+                if isinstance(s_map, dict) and target_title in s_map:
+                    del s_map[target_title]
+
+        titles_list = sec_results.get("exam_titles") or []
+        sec_results["exam_titles"] = [t for t in titles_list if t != target_title]
+        sec_results["by_code"] = by_code
+        db.put(f"school_results/{s_key}", sec_results)
+
+        await query.edit_message_text(
+            f"🗑 *{target_title}* እና በስሩ የተመዘገቡት ውጤቶች በ *{s_key} - {subject}* ሙሉ በሙሉ ተሰርዘዋል።",
+            parse_mode="Markdown",
+        )
+        return
+
+    # Manage Code callbacks
+    if head == "mc_act":
+        act = parts[1]
+        if act == "find":
+            context.user_data["state"] = "awaiting_find_code_query"
+            await query.edit_message_text(
+                "🔍 የተማሪውን ስም ወይም 4-digit ኮድ ያስገቡ፦", parse_mode="Markdown"
+            )
+        elif act == "view_sec":
+            sections = db.get("school_sections") or {}
+            if not sections:
+                await query.edit_message_text("ℹ️ የተመዘገቡ ሴክሽኖች የሉም።")
+                return
+            lines = ["📋 *የሴክሽን ኮዶች:*"]
+            for s_key, s_data in sections.items():
+                students = (s_data or {}).get("students") or {}
+                lines.append(f"\n🏫 *{s_key}* ({len(students)}):")
+                for code, st in students.items():
+                    lines.append(f"  • {st.get('name', 'N/A')}: `{code}`")
+            await query.edit_message_text(
+                "\n".join(lines)[:4000], parse_mode="Markdown"
+            )
+        elif act == "regen":
+            context.user_data["state"] = "awaiting_find_code_query"
+            context.user_data["regen_mode"] = True
+            await query.edit_message_text(
+                "🔄 ኮዱን እንደገና ለማመንጨት የተማሪውን 4-digit ኮድ ያስገቡ፦",
+                parse_mode="Markdown",
+            )
+        return
+
+    # Manage Admin callbacks
+    if head == "ma_act":
+        act = parts[1]
+        if act == "add":
+            context.user_data["state"] = "awaiting_add_admin_id"
+            await query.edit_message_text(
+                "➕ አዲሱን አድሚን ለመጨመር የTelegram User ID ያስገቡ፦",
+                parse_mode="Markdown",
+            )
+        elif act == "list":
+            admins = get_all_admins()
+            lines = ["👥 *የአድሚኖች ዝርዝር:*"]
+            if SUPER_ADMIN_ID:
+                lines.append(f"• 👑 Super Admin: `{SUPER_ADMIN_ID}`")
+            for uid_s, rec in admins.items():
+                if int(uid_s) == int(SUPER_ADMIN_ID):
+                    continue
+                role_txt = rec.get("role", "unknown")
+                extra = ""
+                if role_txt == "teacher":
+                    extra = f" [G{rec.get('grade')} | {rec.get('subject')} | Sec: {','.join(rec.get('sections') or [])}]"
+                elif role_txt == "homeroom":
+                    extra = f" [G{rec.get('grade')} | Sec: {rec.get('section')}]"
+                lines.append(f"• `{uid_s}` — *{role_txt}*{extra}")
+            await query.edit_message_text("\n".join(lines), parse_mode="Markdown")
+        elif act == "remove":
+            admins = get_all_admins()
+            kb = []
+            for uid_s, rec in admins.items():
+                if int(uid_s) == int(SUPER_ADMIN_ID):
+                    continue
+                kb.append(
+                    [
+                        InlineKeyboardButton(
+                            f"❌ {uid_s} ({rec.get('role')})",
+                            callback_data=f"ma_rm:{uid_s}",
+                        )
+                    ]
+                )
+            if not kb:
+                await query.edit_message_text("ℹ️ ለማስወገድ የተመዘገቡ ተጨማሪ አድሚኖች የሉም።")
+                return
+            await query.edit_message_text(
+                "➖ ለማስወገድ አድሚን ይምረጡ፦",
+                reply_markup=InlineKeyboardMarkup(kb),
+            )
+        return
+
+    if head == "ma_rm":
+        target_id = int(parts[1])
+        allowed, reason = can_remove_target_admin(user.id, target_id)
+        if not allowed:
+            await query.edit_message_text(reason, parse_mode="Markdown")
+            return
+        db.delete(f"admins/{target_id}")
+        await query.edit_message_text(
+            f"✅ Admin `{target_id}` ተወግዷል።", parse_mode="Markdown"
+        )
+        return
+
+    if head == "ma_role":
+        role = parts[1]
+        uid = context.user_data.get("pending_new_admin_id")
+        if not uid:
+            return
+        if role == "director":
+            db.put(
+                f"admins/{uid}",
+                {
+                    "user_id": uid,
+                    "role": "director",
+                    "assigned_by": user.id,
+                    "assigned_at": datetime.utcnow().isoformat(),
+                },
+            )
+            context.user_data.pop("pending_new_admin_id", None)
+            await query.edit_message_text(
+                f"✅ User `{uid}` እንደ *Director* ተመድቧል።", parse_mode="Markdown"
+            )
+        elif role == "teacher":
+            await query.edit_message_text(
+                "📘 ለSubject Teacher ክፍል ይምረጡ፦",
+                reply_markup=grade_inline_keyboard("ma_t_grade"),
+            )
+        elif role == "homeroom":
+            await query.edit_message_text(
+                "📌 ለHomeroom (ስምጠሪ) ክፍል ይምረጡ፦",
+                reply_markup=grade_inline_keyboard("ma_h_grade"),
+            )
+        return
+
+    if head == "ma_t_grade":
+        grade = parts[1]
+        context.user_data["pending_teacher_grade"] = grade
+        if grade in STREAM_GRADES:
+            await query.edit_message_text(
+                f"🎓 Grade *{grade}* — Stream ይምረጡ፦",
+                parse_mode="Markdown",
+                reply_markup=stream_inline_keyboard("ma_t_stream", grade),
+            )
+        else:
+            context.user_data["pending_teacher_stream"] = None
+            subjects = get_subjects_for(grade)
+            context.user_data["pending_t_subj_list"] = subjects
+            kb = [
+                [InlineKeyboardButton(s, callback_data=f"ma_t_subj:{i}")]
+                for i, s in enumerate(subjects)
+            ]
+            await query.edit_message_text(
+                f"📘 Grade *{grade}* — ትምህርት ይምረጡ፦",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(kb),
+            )
+        return
+
+    if head == "ma_t_stream":
+        grade, stream = parts[1], parts[2]
+        context.user_data["pending_teacher_grade"] = grade
+        context.user_data["pending_teacher_stream"] = stream
+        subjects = get_subjects_for(grade, stream)
+        context.user_data["pending_t_subj_list"] = subjects
+        kb = [
+            [InlineKeyboardButton(s, callback_data=f"ma_t_subj:{i}")]
+            for i, s in enumerate(subjects)
+        ]
+        await query.edit_message_text(
+            f"📘 Grade *{grade}* ({stream}) — ትምህርት ይምረጡ፦",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    if head == "ma_t_subj":
+        idx = int(parts[1])
+        subjects = context.user_data.get("pending_t_subj_list") or []
+        context.user_data["pending_teacher_subject"] = subjects[idx]
+        context.user_data["state"] = "awaiting_teacher_sections"
+        await query.edit_message_text(
+            f"🏫 ለ *{subjects[idx]}* የተፈቀዱ ሴክሽኖችን ያስገቡ (ለምሳሌ `A, B` ወይም `A-C`)፦",
+            parse_mode="Markdown",
+        )
+        return
+
+    if head == "ma_h_grade":
+        grade = parts[1]
+        context.user_data["pending_hr_grade"] = grade
+        if grade in STREAM_GRADES:
+            await query.edit_message_text(
+                f"🎓 Grade *{grade}* — Stream ይምረጡ፦",
+                parse_mode="Markdown",
+                reply_markup=stream_inline_keyboard("ma_h_stream", grade),
+            )
+        else:
+            context.user_data["pending_hr_stream"] = None
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            f"Sec {s}", callback_data=f"ma_h_sec:{s}"
+                        )
+                        for s in ("A", "B", "C", "D")
+                    ]
+                ]
+            )
+            await query.edit_message_text(
+                "📌 የስምጠሪ ሴክሽን ይምረጡ፦", reply_markup=kb
+            )
+        return
+
+    if head == "ma_h_stream":
+        grade, stream = parts[1], parts[2]
+        context.user_data["pending_hr_grade"] = grade
+        context.user_data["pending_hr_stream"] = stream
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"Sec {s}", callback_data=f"ma_h_sec:{s}"
+                    )
+                    for s in ("A", "B", "C", "D")
+                ]
+            ]
+        )
+        await query.edit_message_text("📌 የስምጠሪ ሴክሽን ይምረጡ፦", reply_markup=kb)
+        return
+
+    if head == "ma_h_sec":
+        sec = parts[1]
+        uid = context.user_data.pop("pending_new_admin_id")
+        grade = context.user_data.pop("pending_hr_grade")
+        stream = context.user_data.pop("pending_hr_stream", None)
+
+        db.put(
+            f"admins/{uid}",
+            {
+                "user_id": uid,
+                "role": "homeroom",
+                "grade": grade,
+                "stream": stream,
+                "section": sec,
+                "assigned_by": user.id,
+                "assigned_at": datetime.utcnow().isoformat(),
+            },
+        )
+        await query.edit_message_text(
+            f"✅ User `{uid}` ለ *{section_key(grade, sec, stream)}* እንደ *Homeroom (ስምጠሪ)* ተመድቧል።",
+            parse_mode="Markdown",
+        )
+        return
+
+
+# ---------------------------------------------------------
+# 14. APPLICATION BOOTSTRAP
+# ---------------------------------------------------------
+def main() -> None:
+    if BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
+        logger.warning("BOT_TOKEN is not set in environment variables.")
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CallbackQueryHandler(callback_router))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document_upload))
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, text_router)
+    )
+
+    logger.info("FAF Quiz Bot started successfully.")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
