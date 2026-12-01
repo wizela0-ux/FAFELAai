@@ -3,4 +3,4 @@ google-genai
 aiohttp
 flask
 python-telegram-bot
-
+openpyxl
