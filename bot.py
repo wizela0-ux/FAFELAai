@@ -2227,7 +2227,7 @@ def get_subjects_for_grade_stream(grade: str, stream: str | None) -> list[tuple[
     return NATURAL_SUBJECTS if stream == "nat" else SOCIAL_SUBJECTS
 
 
-async show_adm_section_picker(
+async def show_adm_section_picker(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     action_prefix: str,
