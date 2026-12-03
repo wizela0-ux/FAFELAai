@@ -4,3 +4,4 @@ aiohttp
 flask
 python-telegram-bot
 openpyxl
+python-docx
