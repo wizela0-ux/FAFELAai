@@ -56,6 +56,35 @@ ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
 SUPER_ADMIN_ID = os.environ.get("SUPER_ADMIN_ID", "").strip()
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "Wizzela").lstrip("@").strip()
 
+# Open list of Channel/Group IDs or @usernames where the bot is Admin.
+# Add IDs directly here (e.g. "-1001234567890", "@your_channel") or manage them in Admin -> Broadcast -> Manage Channels/Groups.
+BROADCAST_CHANNELS: list[str] = []
+
+
+def get_all_broadcast_channels() -> list[dict]:
+    """Combines open BROADCAST_CHANNELS list in code with channels saved in Firebase."""
+    channels: list[dict] = []
+    seen: set[str] = set()
+    env_raw = os.environ.get("BROADCAST_CHANNELS", "").strip()
+    env_list = [x.strip() for x in env_raw.split(",") if x.strip()] if env_raw else []
+
+    for ch_id in list(BROADCAST_CHANNELS) + env_list:
+        key = str(ch_id).strip()
+        if key and key not in seen:
+            seen.add(key)
+            channels.append({"id": key, "title": key, "source": "code"})
+
+    fb_channels = db_get("/broadcast_channels") or {}
+    if isinstance(fb_channels, dict):
+        for k, v in fb_channels.items():
+            if isinstance(v, dict):
+                cid = str(v.get("chat_id", k)).strip()
+                title = str(v.get("title") or cid)
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    channels.append({"id": cid, "title": title, "fb_key": k, "source": "firebase"})
+    return channels
+
 
 def db_get(path: str):
     """Safely fetches JSON data from Firebase RTDB."""
@@ -1553,7 +1582,26 @@ def build_review_text_from_record(record: dict) -> str:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track_active_bot_user(update.effective_user)
     await delete_user_message(update)
+    arg = (context.args[0].strip().lower() if context.args else "")
+    if arg == "quiz":
+        await open_grade_selection(update, context)
+        return
+    if arg == "result":
+        await open_result_menu(update, context)
+        return
     await show_main_menu(update, context)
+
+
+async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    track_active_bot_user(update.effective_user)
+    await delete_user_message(update)
+    await open_grade_selection(update, context)
+
+
+async def cmd_support(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    track_active_bot_user(update.effective_user)
+    await delete_user_message(update)
+    await open_support_menu(update, context)
 
 
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2608,14 +2656,16 @@ async def open_broadcast_menu(update: Update, context: ContextTypes.DEFAULT_TYPE
         await edit_or_send(update, "⛔ Access Denied.", InlineKeyboardMarkup([[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_home")]]))
         return
     clear_input_states(context)
+    ch_count = len(get_all_broadcast_channels())
     kb = [
         [InlineKeyboardButton("📢 Send New Broadcast", callback_data="adm_bc_new")],
         [InlineKeyboardButton("📋 Sent Broadcasts (Edit / Delete)", callback_data="adm_bc_list")],
+        [InlineKeyboardButton(f"📡 Manage Channels / Groups ({ch_count})", callback_data="adm_bc_channels")],
         [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_home")],
     ]
     await edit_or_send(
         update,
-        "📢 Broadcast Center\n\nYou can send Text, Photo, File/Document, or Video to all bot users, and edit or delete sent broadcasts.",
+        "📢 Broadcast Center\n\nYou can send Text, Photo, File/Document, or Video to bot users and linked Channels/Groups (with Start Quiz / See Result buttons), and edit or delete sent broadcasts.",
         InlineKeyboardMarkup(kb),
     )
 
@@ -3927,6 +3977,65 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["adm_state"] = {"action": "broadcast_edit_text", "bc_id": bc_id}
             kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_bcpick_{bc_id}")]]
             await edit_or_send(update, "✏️ Enter the new text / caption for this broadcast:", InlineKeyboardMarkup(kb))
+
+        elif data.startswith("adm_bc_cta_"):
+            cta_mode = data.split("_", 3)[3]
+            draft = context.user_data.get("bc_draft")
+            if not isinstance(draft, dict):
+                await open_broadcast_menu(update, context)
+                return
+            draft["cta_mode"] = cta_mode
+            await show_broadcast_draft_options(update, context)
+
+        elif data.startswith("adm_bc_tgt_"):
+            tgt_mode = data.split("_", 3)[3]
+            draft = context.user_data.get("bc_draft")
+            if not isinstance(draft, dict):
+                await open_broadcast_menu(update, context)
+                return
+            draft["target_mode"] = tgt_mode
+            await show_broadcast_draft_options(update, context)
+
+        elif data == "adm_bc_send_now":
+            if not can_user_access_module(update.effective_user, "broadcast"):
+                await query.answer("⛔ Access Denied.", show_alert=True)
+                return
+            draft = context.user_data.pop("bc_draft", None)
+            if not isinstance(draft, dict):
+                await open_broadcast_menu(update, context)
+                return
+            clear_input_states(context)
+            await _execute_rich_broadcast(
+                update,
+                context,
+                draft.get("type", "text"),
+                draft.get("text", ""),
+                draft.get("file_id", ""),
+                cta_mode=draft.get("cta_mode", "none"),
+                target_mode=draft.get("target_mode", "all"),
+            )
+
+        elif data == "adm_bc_channels":
+            await open_broadcast_channels_menu(update, context)
+
+        elif data == "adm_bc_ch_add":
+            if not can_user_access_module(update.effective_user, "broadcast"):
+                await query.answer("⛔ Access Denied.", show_alert=True)
+                return
+            clear_input_states(context)
+            context.user_data["adm_state"] = {"action": "add_broadcast_channel"}
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_bc_channels")]]
+            await edit_or_send(
+                update,
+                "📡 Add Channel / Group\n\n1) Make sure this bot is added as an Admin (with Post Messages permission) in the channel/group.\n"
+                "2) Send the Channel/Group ID (e.g. -1001234567890), @username, or forward any message from that channel:",
+                InlineKeyboardMarkup(kb),
+            )
+
+        elif data.startswith("adm_bc_ch_del_"):
+            fb_key = data.split("_", 4)[4]
+            db_delete(f"/broadcast_channels/{fb_key}")
+            await open_broadcast_channels_menu(update, context)
 
         elif data.startswith("adm_bcdel_"):
             bc_id = data.split("_", 2)[2]
@@ -5750,24 +5859,133 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ==========================================
 # 11. MEDIA / DOCUMENT & TEXT INPUT HANDLERS
 # ==========================================
-async def _execute_rich_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE, msg_type: str, text_or_caption: str = "", file_id: str = ""):
+def _build_broadcast_reply_markup(cta_mode: str, is_channel: bool = False, bot_username: str = "") -> InlineKeyboardMarkup | None:
+    if cta_mode not in ("quiz", "result", "both"):
+        return None
+    buttons: list[list[InlineKeyboardButton]] = []
+    if is_channel and bot_username:
+        if cta_mode in ("quiz", "both"):
+            buttons.append([InlineKeyboardButton("📝 Start Quiz", url=f"https://t.me/{bot_username}?start=quiz")])
+        if cta_mode in ("result", "both"):
+            buttons.append([InlineKeyboardButton("📊 See Your Result", url=f"https://t.me/{bot_username}?start=result")])
+    else:
+        if cta_mode in ("quiz", "both"):
+            buttons.append([InlineKeyboardButton("📝 Start Quiz", callback_data="menu_quiz")])
+        if cta_mode in ("result", "both"):
+            buttons.append([InlineKeyboardButton("📊 See Your Result", callback_data="menu_result")])
+    return InlineKeyboardMarkup(buttons) if buttons else None
+
+
+async def show_broadcast_draft_options(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    draft = context.user_data.get("bc_draft") or {}
+    cta_mode = draft.get("cta_mode", "none")
+    target_mode = draft.get("target_mode", "all")
+    ch_count = len(get_all_broadcast_channels())
+
+    cta_labels = {
+        "none": "No Button",
+        "quiz": "📝 Start Quiz",
+        "result": "📊 See Your Result",
+        "both": "📝 Start Quiz + 📊 See Your Result",
+    }
+    tgt_labels = {
+        "all": f"👥 Users + 📡 Channels/Groups ({ch_count})",
+        "users": "👥 Bot Users Only",
+        "channels": f"📡 Channels/Groups Only ({ch_count})",
+    }
+
+    def mark(val: str, current: str, label: str) -> str:
+        return f"✅ {label}" if val == current else label
+
+    kb = [
+        [
+            InlineKeyboardButton(mark("quiz", cta_mode, "📝 Start Quiz"), callback_data="adm_bc_cta_quiz"),
+            InlineKeyboardButton(mark("result", cta_mode, "📊 See Your Result"), callback_data="adm_bc_cta_result"),
+        ],
+        [
+            InlineKeyboardButton(mark("both", cta_mode, "📝 + 📊 Both"), callback_data="adm_bc_cta_both"),
+            InlineKeyboardButton(mark("none", cta_mode, "❌ No Button"), callback_data="adm_bc_cta_none"),
+        ],
+        [InlineKeyboardButton(mark("all", target_mode, f"👥 Users + 📡 Channels ({ch_count})"), callback_data="adm_bc_tgt_all")],
+        [
+            InlineKeyboardButton(mark("users", target_mode, "👥 Users Only"), callback_data="adm_bc_tgt_users"),
+            InlineKeyboardButton(mark("channels", target_mode, "📡 Channels Only"), callback_data="adm_bc_tgt_channels"),
+        ],
+        [InlineKeyboardButton("🚀 Send Broadcast Now", callback_data="adm_bc_send_now")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="adm_broadcast")],
+    ]
+    preview = (draft.get("text") or "(Media without caption)")[:180]
+    msg = (
+        f"📢 Ready to Broadcast\n\n"
+        f"Type: {str(draft.get('type', 'text')).upper()}\n"
+        f"Button: {cta_labels.get(cta_mode, 'No Button')}\n"
+        f"Target: {tgt_labels.get(target_mode, 'All')}\n\n"
+        f"Preview:\n{preview}"
+    )
+    await edit_or_send(update, msg, InlineKeyboardMarkup(kb))
+
+
+async def open_broadcast_channels_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not can_user_access_module(update.effective_user, "broadcast"):
+        await edit_or_send(update, "⛔ Access Denied.", InlineKeyboardMarkup([[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_broadcast")]]))
+        return
+    clear_input_states(context)
+    channels = get_all_broadcast_channels()
+    kb: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton("➕ Add Channel / Group", callback_data="adm_bc_ch_add")],
+    ]
+    lines = ["📡 Connected Channels & Groups\n"]
+    if not channels:
+        lines.append("No channels or groups added yet. Make the bot Admin in a channel/group, then add its ID or @username.")
+    else:
+        for idx, ch in enumerate(channels, 1):
+            src_tag = "Code" if ch["source"] == "code" else "Saved"
+            lines.append(f"{idx}. {ch['title']} ({ch['id']}) [{src_tag}]")
+            if ch["source"] == "firebase" and ch.get("fb_key"):
+                kb.append([InlineKeyboardButton(f"🗑 Remove {ch['title'][:25]}", callback_data=f"adm_bc_ch_del_{ch['fb_key']}")])
+    kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_broadcast")])
+    await edit_or_send(update, "\n".join(lines), InlineKeyboardMarkup(kb))
+
+
+async def _execute_rich_broadcast(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    msg_type: str,
+    text_or_caption: str = "",
+    file_id: str = "",
+    cta_mode: str = "none",
+    target_mode: str = "all",
+):
     bot_users = db_get("/bot_users") or {}
+    channels = get_all_broadcast_channels()
+    bot_username = ""
+    try:
+        me = await context.bot.get_me()
+        bot_username = me.username or ""
+    except Exception:
+        pass
+
+    user_markup = _build_broadcast_reply_markup(cta_mode, is_channel=False, bot_username=bot_username)
+    chan_markup = _build_broadcast_reply_markup(cta_mode, is_channel=True, bot_username=bot_username)
+
     sent_ok = 0
     sent_fail = 0
+    chan_ok = 0
+    chan_fail = 0
     sent_messages: dict[str, int] = {}
 
-    if isinstance(bot_users, dict):
+    if target_mode in ("all", "users") and isinstance(bot_users, dict):
         for uid_k in bot_users.keys():
             try:
                 uid_int = int(uid_k)
                 if msg_type == "text":
-                    sent_msg = await context.bot.send_message(chat_id=uid_int, text=f"📢 Announcement:\n\n{text_or_caption}")
+                    sent_msg = await context.bot.send_message(chat_id=uid_int, text=f"📢 Announcement:\n\n{text_or_caption}", reply_markup=user_markup)
                 elif msg_type == "photo":
-                    sent_msg = await context.bot.send_photo(chat_id=uid_int, photo=file_id, caption=text_or_caption or None)
+                    sent_msg = await context.bot.send_photo(chat_id=uid_int, photo=file_id, caption=text_or_caption or None, reply_markup=user_markup)
                 elif msg_type == "document":
-                    sent_msg = await context.bot.send_document(chat_id=uid_int, document=file_id, caption=text_or_caption or None)
+                    sent_msg = await context.bot.send_document(chat_id=uid_int, document=file_id, caption=text_or_caption or None, reply_markup=user_markup)
                 elif msg_type == "video":
-                    sent_msg = await context.bot.send_video(chat_id=uid_int, video=file_id, caption=text_or_caption or None)
+                    sent_msg = await context.bot.send_video(chat_id=uid_int, video=file_id, caption=text_or_caption or None, reply_markup=user_markup)
                 else:
                     continue
                 sent_messages[str(uid_k)] = sent_msg.message_id
@@ -5775,21 +5993,45 @@ async def _execute_rich_broadcast(update: Update, context: ContextTypes.DEFAULT_
             except Exception:
                 sent_fail += 1
 
+    if target_mode in ("all", "channels"):
+        for ch in channels:
+            ch_id = ch["id"]
+            target_chat = int(ch_id) if str(ch_id).lstrip("-").isdigit() else ch_id
+            try:
+                if msg_type == "text":
+                    sent_msg = await context.bot.send_message(chat_id=target_chat, text=f"📢 Announcement:\n\n{text_or_caption}", reply_markup=chan_markup)
+                elif msg_type == "photo":
+                    sent_msg = await context.bot.send_photo(chat_id=target_chat, photo=file_id, caption=text_or_caption or None, reply_markup=chan_markup)
+                elif msg_type == "document":
+                    sent_msg = await context.bot.send_document(chat_id=target_chat, document=file_id, caption=text_or_caption or None, reply_markup=chan_markup)
+                elif msg_type == "video":
+                    sent_msg = await context.bot.send_video(chat_id=target_chat, video=file_id, caption=text_or_caption or None, reply_markup=chan_markup)
+                else:
+                    continue
+                sent_messages[str(sent_msg.chat.id)] = sent_msg.message_id
+                chan_ok += 1
+            except Exception:
+                chan_fail += 1
+
     bc_id = f"bc_{int(time.time())}"
     db_put(f"/broadcasts/{bc_id}", {
         "type": msg_type,
         "text": text_or_caption if msg_type == "text" else "",
         "caption": text_or_caption if msg_type != "text" else "",
         "file_id": file_id,
+        "cta_mode": cta_mode,
+        "target_mode": target_mode,
         "created_at": datetime.utcnow().isoformat(),
         "sent_messages": sent_messages,
     })
 
     kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_broadcast")]]
-    await update.message.reply_text(
-        f"✅ Broadcast Sent!\n• Delivered: {sent_ok}\n• Failed/Blocked: {sent_fail}",
-        reply_markup=InlineKeyboardMarkup(kb),
+    summary = (
+        f"✅ Broadcast Sent!\n"
+        f"• Users Delivered: {sent_ok} (Failed: {sent_fail})\n"
+        f"• Channels/Groups Delivered: {chan_ok} (Failed: {chan_fail})"
     )
+    await edit_or_send(update, summary, InlineKeyboardMarkup(kb))
 
 
 async def handle_media_broadcast_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5807,10 +6049,12 @@ async def handle_media_broadcast_messages(update: Update, context: ContextTypes.
     clear_input_states(context)
     if update.message.photo:
         file_id = update.message.photo[-1].file_id
-        await _execute_rich_broadcast(update, context, "photo", caption, file_id)
+        context.user_data["bc_draft"] = {"type": "photo", "text": caption, "file_id": file_id, "cta_mode": "none", "target_mode": "all"}
+        await show_broadcast_draft_options(update, context)
     elif update.message.video:
         file_id = update.message.video.file_id
-        await _execute_rich_broadcast(update, context, "video", caption, file_id)
+        context.user_data["bc_draft"] = {"type": "video", "text": caption, "file_id": file_id, "cta_mode": "none", "target_mode": "all"}
+        await show_broadcast_draft_options(update, context)
 
 
 async def handle_document_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5826,7 +6070,8 @@ async def handle_document_messages(update: Update, context: ContextTypes.DEFAULT
         caption = (update.message.caption or "").strip()
         file_id = update.message.document.file_id
         clear_input_states(context)
-        await _execute_rich_broadcast(update, context, "document", caption, file_id)
+        context.user_data["bc_draft"] = {"type": "document", "text": caption, "file_id": file_id, "cta_mode": "none", "target_mode": "all"}
+        await show_broadcast_draft_options(update, context)
         return
 
     if action not in ("add_students_file", "upload_result_file", "each_subject_file_upload", "qz_add_questions_file"):
@@ -6219,13 +6464,49 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("✅ Question updated!", reply_markup=InlineKeyboardMarkup(kb))
             return
 
-        # --- Broadcast text & edit ---
+        # --- Broadcast text, channel add & edit ---
+        if action == "add_broadcast_channel":
+            if not can_user_access_module(update.effective_user, "broadcast"):
+                await update.message.reply_text("⛔ Access Denied.")
+                return
+            target_input = raw_text.strip()
+            fwd_origin = getattr(update.message, "forward_origin", None)
+            if fwd_origin and getattr(fwd_origin, "chat", None):
+                target_input = str(fwd_origin.chat.id)
+            elif getattr(update.message, "forward_from_chat", None):
+                target_input = str(update.message.forward_from_chat.id)
+
+            try:
+                chat_obj = await context.bot.get_chat(target_input)
+                ch_id_str = str(chat_obj.id)
+                ch_title = chat_obj.title or chat_obj.username or ch_id_str
+                db_put(f"/broadcast_channels/{ch_id_str}", {
+                    "chat_id": ch_id_str,
+                    "title": ch_title,
+                    "type": str(chat_obj.type),
+                    "added_at": datetime.utcnow().isoformat(),
+                })
+                clear_input_states(context)
+                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_bc_channels")]]
+                await update.message.reply_text(
+                    f"✅ Channel/Group Added!\n• Title: {ch_title}\n• ID: {ch_id_str}",
+                    reply_markup=InlineKeyboardMarkup(kb),
+                )
+            except Exception as e:
+                kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_bc_channels")]]
+                await update.message.reply_text(
+                    f"⚠️ Could not access '{target_input}'. Make sure the bot is added as Admin in that channel/group.\n({e})",
+                    reply_markup=InlineKeyboardMarkup(kb),
+                )
+            return
+
         if action == "broadcast_message":
             if not can_user_access_module(update.effective_user, "broadcast"):
                 await update.message.reply_text("⛔ Access Denied.")
                 return
             clear_input_states(context)
-            await _execute_rich_broadcast(update, context, "text", raw_text)
+            context.user_data["bc_draft"] = {"type": "text", "text": raw_text, "file_id": "", "cta_mode": "none", "target_mode": "all"}
+            await show_broadcast_draft_options(update, context)
             return
 
         if action == "broadcast_edit_text":
@@ -6235,14 +6516,24 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             bc_id = adm_state["bc_id"]
             bc_obj = db_get(f"/broadcasts/{bc_id}") or {}
             btype = bc_obj.get("type", "text")
+            cta_mode = bc_obj.get("cta_mode", "none")
+            bot_username = ""
+            try:
+                bot_username = (await context.bot.get_me()).username or ""
+            except Exception:
+                pass
+            user_markup = _build_broadcast_reply_markup(cta_mode, is_channel=False, bot_username=bot_username)
+            chan_markup = _build_broadcast_reply_markup(cta_mode, is_channel=True, bot_username=bot_username)
             sent_map = bc_obj.get("sent_messages") if isinstance(bc_obj.get("sent_messages"), dict) else {}
             edited_ok = 0
             for uid_k, msg_id_v in sent_map.items():
                 try:
+                    cid_int = int(uid_k)
+                    markup = chan_markup if cid_int < 0 else user_markup
                     if btype == "text":
-                        await context.bot.edit_message_text(chat_id=int(uid_k), message_id=int(msg_id_v), text=f"📢 Announcement:\n\n{raw_text}")
+                        await context.bot.edit_message_text(chat_id=cid_int, message_id=int(msg_id_v), text=f"📢 Announcement:\n\n{raw_text}", reply_markup=markup)
                     else:
-                        await context.bot.edit_message_caption(chat_id=int(uid_k), message_id=int(msg_id_v), caption=raw_text)
+                        await context.bot.edit_message_caption(chat_id=cid_int, message_id=int(msg_id_v), caption=raw_text, reply_markup=markup)
                     edited_ok += 1
                 except Exception:
                     pass
@@ -6747,6 +7038,8 @@ def main():
     app = ApplicationBuilder().token(bot_token).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("quiz", cmd_quiz))
+    app.add_handler(CommandHandler("support", cmd_support))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CallbackQueryHandler(handle_callbacks))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document_messages))
