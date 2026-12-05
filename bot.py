@@ -1,5 +1,6 @@
-
+```python
 from datetime import datetime
+import asyncio
 import csv
 import io
 import os
@@ -158,10 +159,11 @@ def db_delete(path: str):
 
 
 def track_active_bot_user(user):
-    """Keeps lightweight user record for Status count and Broadcast delivery."""
+    """Keeps lightweight user record for Status count, Broadcast delivery, and active time tracking."""
     if not user or not getattr(user, "id", None):
         return
     uid_str = str(user.id)
+    now_ts = time.time()
     existing = db_get(f"/bot_users/{uid_str}")
     payload = {
         "user_id": user.id,
@@ -172,6 +174,59 @@ def track_active_bot_user(user):
     if not isinstance(existing, dict) or not existing.get("joined_at"):
         payload["joined_at"] = datetime.utcnow().isoformat()
     db_patch(f"/bot_users/{uid_str}", payload)
+
+    # Active time tracking (counts gap <= 10 mins as active session time)
+    stats = db_get(f"/user_stats/{uid_str}") or {}
+    if not isinstance(stats, dict):
+        stats = {}
+    last_ping = float(stats.get("last_ping_ts", 0) or 0)
+    total_sec = int(stats.get("total_seconds", 0) or 0)
+    if last_ping > 0 and 0 < (now_ts - last_ping) <= 600:
+        total_sec += int(now_ts - last_ping)
+    db_patch(f"/user_stats/{uid_str}", {
+        "user_id": user.id,
+        "name": f"{user.first_name or ''} {user.last_name or ''}".strip() or "User",
+        "username": user.username or "",
+        "total_seconds": total_sec,
+        "last_ping_ts": now_ts,
+        "last_seen": datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+    })
+
+
+def log_user_activity(user, action_text: str):
+    """Appends a concise user activity event and keeps the latest 60 logs."""
+    if not user or not getattr(user, "id", None):
+        return
+    name = f"{user.first_name or ''} {user.last_name or ''}".strip() or "User"
+    uname = f"@{user.username}" if getattr(user, "username", None) else ""
+    entry = {
+        "user_id": user.id,
+        "name": name,
+        "username": uname,
+        "action": action_text,
+        "time": datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+        "ts": time.time(),
+    }
+    logs = db_get("/activity_logs_recent")
+    if not isinstance(logs, list):
+        logs = []
+    logs.insert(0, entry)
+    db_put("/activity_logs_recent", logs[:60])
+
+
+def increment_user_quiz_stats(user, questions_count: int = 0, completed_inc: int = 0):
+    if not user or not getattr(user, "id", None):
+        return
+    uid_str = str(user.id)
+    stats = db_get(f"/user_stats/{uid_str}") or {}
+    if not isinstance(stats, dict):
+        stats = {}
+    q_total = int(stats.get("questions_answered", 0) or 0) + questions_count
+    c_total = int(stats.get("quizzes_completed", 0) or 0) + completed_inc
+    db_patch(f"/user_stats/{uid_str}", {
+        "questions_answered": q_total,
+        "quizzes_completed": c_total,
+    })
 
 
 def get_quiz_subject_db_path(grade: str, stream: str | None, subject_code: str) -> str:
@@ -1623,12 +1678,16 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_name = update.effective_user.first_name if update.effective_user else "Student"
     keyboard = [
         [InlineKeyboardButton(TEXTS["btn_quiz"], callback_data="menu_quiz")],
+        [InlineKeyboardButton("⏱️ Entrance Mock Exam", callback_data="menu_mock")],
         [InlineKeyboardButton(TEXTS["btn_result"], callback_data="menu_result")],
         [InlineKeyboardButton(TEXTS["btn_support"], callback_data="menu_support")],
         [InlineKeyboardButton(TEXTS["btn_about"], callback_data="menu_about")],
     ]
     if is_authorized_admin(update.effective_user):
         keyboard.append([InlineKeyboardButton("🛠 Admin Dashboard", callback_data="adm_home")])
+    mock_sess = context.user_data.get("mock_session")
+    if isinstance(mock_sess, dict) and mock_sess.get("active") and time.time() < float(mock_sess.get("end_ts", 0)):
+        keyboard.insert(0, [InlineKeyboardButton("⏱️ Resume Active Mock Exam", callback_data="mock_resume")])
     if context.user_data.get("quiz_in_progress"):
         keyboard.insert(0, [InlineKeyboardButton(TEXTS["btn_resume"], callback_data="resume_quiz")])
         msg = f"{TEXTS['resume_quiz']}\n\n{TEXTS['welcome'].format(user_name)}"
@@ -1912,6 +1971,8 @@ async def render_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "review_items": review_items,
         }
         save_user_quiz_attempt(user.id, attempt_record)
+        increment_user_quiz_stats(user, questions_count=q_count, completed_inc=1)
+        log_user_activity(user, f"Finished {SUBJECT_NAME_MAP.get(sub_code, sub_code.upper())} ({unit_title}) Quiz: {correct_count}/{q_count}")
 
     full_text = f"{header}\n" + "\n".join(review_lines)
     keyboard = [
@@ -1919,6 +1980,248 @@ async def render_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton(TEXTS["btn_main_menu"], callback_data="main_menu")],
     ]
     await send_long_text(update, full_text, InlineKeyboardMarkup(keyboard))
+
+
+
+# ==========================================
+# 6B. TIMED ENTRANCE MOCK EXAMS (NO PAUSE + INTERVAL REMINDERS)
+# ==========================================
+MOCK_SUBJECTS = {
+    "common": ["eng", "math", "apt"],
+    "nat": ["phy", "chem", "bio"],
+    "soc": ["geo", "hist", "econ"],
+}
+MOCK_SUBJECT_LABELS = {
+    "eng": "🇬🇧 English",
+    "math": "📐 Mathematics",
+    "apt": "🧠 Scholastic Aptitude (SAT)",
+    "phy": "⚛️ Physics",
+    "chem": "🧪 Chemistry",
+    "bio": "🧬 Biology",
+    "geo": "🌍 Geography",
+    "hist": "📜 History",
+    "econ": "📈 Economics",
+}
+
+
+def format_duration_hms(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m}m"
+    if m > 0:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+async def open_mock_stream_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    clear_input_states(context)
+    kb = [
+        [InlineKeyboardButton("📚 Common (English, Maths, Aptitude)", callback_data="mock_st_common")],
+        [InlineKeyboardButton("🔬 Natural Science (Phy, Chem, Bio)", callback_data="mock_st_nat")],
+        [InlineKeyboardButton("📖 Social Science (Geo, Hist, Econ)", callback_data="mock_st_soc")],
+        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="main_menu")],
+    ]
+    await edit_or_send(
+        update,
+        "⏱️ Entrance Mock Exam\n\nPractice past national entrance exams under real timed conditions (no pause once started).\n\nSelect Category / Stream:",
+        InlineKeyboardMarkup(kb),
+    )
+
+
+async def open_mock_subject_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, stream: str):
+    subs = MOCK_SUBJECTS.get(stream, [])
+    kb = [[InlineKeyboardButton(MOCK_SUBJECT_LABELS.get(sc, sc.upper()), callback_data=f"mock_sub_{stream}_{sc}")] for sc in subs]
+    kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data="menu_mock")])
+    await edit_or_send(update, "⏱️ Select Subject for Mock Exam:", InlineKeyboardMarkup(kb))
+
+
+async def open_mock_exam_list(update: Update, context: ContextTypes.DEFAULT_TYPE, stream: str, sub_code: str):
+    exams = db_get(f"/mock_exams/{stream}/{sub_code}") or {}
+    kb: list[list[InlineKeyboardButton]] = []
+    if isinstance(exams, dict):
+        for ex_id, ex_obj in exams.items():
+            if not isinstance(ex_obj, dict) or not ex_obj.get("released", True):
+                continue
+            qs = ex_obj.get("questions") or []
+            q_len = len(qs) if isinstance(qs, list) else len(qs.keys()) if isinstance(qs, dict) else 0
+            dur = int(ex_obj.get("duration_min", 60) or 60)
+            title = str(ex_obj.get("title", ex_id))
+            kb.append([InlineKeyboardButton(f"📝 {title} ({q_len} Qs | {dur} min)", callback_data=f"mock_pick_{stream}_{sub_code}_{ex_id}")])
+    if not kb:
+        kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"mock_st_{stream}")])
+        await edit_or_send(
+            update,
+            f"⏱️ {MOCK_SUBJECT_LABELS.get(sub_code, sub_code.upper())}\n\nNo mock exams have been uploaded for this subject yet.",
+            InlineKeyboardMarkup(kb),
+        )
+        return
+    kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"mock_st_{stream}")])
+    await edit_or_send(
+        update,
+        f"⏱️ {MOCK_SUBJECT_LABELS.get(sub_code, sub_code.upper())}\n\nSelect a Mock Exam:",
+        InlineKeyboardMarkup(kb),
+    )
+
+
+async def _mock_timer_watcher(bot, chat_id: int, user, context_user_data: dict, session_id: str, end_ts: float, duration_min: int):
+    interval_min = 15 if duration_min > 60 else 10
+    notified_marks: set[int] = set()
+    while True:
+        sess = context_user_data.get("mock_session")
+        if not isinstance(sess, dict) or not sess.get("active") or sess.get("session_id") != session_id:
+            return
+        rem_sec = end_ts - time.time()
+        if rem_sec <= 0:
+            try:
+                await _finalize_mock_exam_from_bg(bot, chat_id, user, context_user_data, timed_out=True)
+            except Exception as e:
+                print(f"[Mock Timer Auto-Submit Error] {e}")
+            return
+
+        rem_min = int((rem_sec + 59) // 60)
+        if rem_min == 5 and 5 not in notified_marks and duration_min > 5:
+            notified_marks.add(5)
+            try:
+                await bot.send_message(chat_id=chat_id, text="⚠️ Mock Exam Reminder: 5 minutes remaining! Prepare to submit.")
+            except Exception:
+                pass
+        elif rem_min < duration_min and rem_min > 5 and (rem_min % interval_min == 0) and rem_min not in notified_marks:
+            notified_marks.add(rem_min)
+            try:
+                await bot.send_message(chat_id=chat_id, text=f"⏳ Mock Exam Timer: {rem_min} minutes remaining.")
+            except Exception:
+                pass
+
+        await asyncio.sleep(20)
+
+
+async def render_mock_question(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    sess = context.user_data.get("mock_session")
+    if not isinstance(sess, dict) or not sess.get("active"):
+        await show_main_menu(update, context)
+        return
+    if time.time() >= float(sess.get("end_ts", 0)):
+        await _finalize_mock_exam(update, context, timed_out=True)
+        return
+
+    questions = sess.get("questions", [])
+    idx = int(sess.get("idx", 0))
+    if idx < 0 or idx >= len(questions):
+        await _finalize_mock_exam(update, context, timed_out=False)
+        return
+
+    q_data = questions[idx]
+    q_text = q_data.get("question", "")
+    options = q_data.get("options", [])
+    answers = sess.get("answers", {})
+    rem_min = max(1, int((float(sess["end_ts"]) - time.time() + 59) // 60))
+
+    body = f"⏱️ {sess.get('title', 'Mock Exam')}  |  ⏳ ~{rem_min} min left\n📍 Question {idx + 1} of {len(questions)}\n\n{q_text}\n\n"
+    for opt in options:
+        body += f"{opt}\n"
+
+    keyboard: list[list[InlineKeyboardButton]] = []
+    opt_row: list[InlineKeyboardButton] = []
+    for opt_idx, opt in enumerate(options):
+        letter = opt.split(")")[0].strip() if ")" in opt else str(opt_idx + 1)
+        chosen_mark = "✅ " if answers.get(idx) == opt_idx else ""
+        opt_row.append(InlineKeyboardButton(f"{chosen_mark}{letter}", callback_data=f"mock_ans_{idx}_{opt_idx}"))
+    keyboard.append(opt_row)
+
+    nav_row: list[InlineKeyboardButton] = []
+    if idx > 0:
+        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"mock_nav_{idx - 1}"))
+    if idx + 1 < len(questions):
+        nav_row.append(InlineKeyboardButton("Skip ➡️", callback_data=f"mock_nav_{idx + 1}"))
+    nav_row.append(InlineKeyboardButton("✅ Submit Exam", callback_data="mock_submit_confirm"))
+    keyboard.append(nav_row)
+
+    await edit_or_send(update, body, InlineKeyboardMarkup(keyboard))
+
+
+def _compute_mock_summary_text(sess: dict, user, timed_out: bool) -> tuple[str, list[dict]]:
+    questions = sess.get("questions", [])
+    answers = sess.get("answers", {})
+    total = len(questions)
+    correct_count = 0
+    wrong_items: list[dict] = []
+
+    for idx, q_data in enumerate(questions):
+        options = q_data.get("options", [])
+        c_idx = q_data.get("correct", 0)
+        u_idx = answers.get(idx)
+        c_txt = options[c_idx] if 0 <= c_idx < len(options) else "N/A"
+        u_txt = options[u_idx] if isinstance(u_idx, int) and 0 <= u_idx < len(options) else "No answer"
+        if u_idx == c_idx:
+            correct_count += 1
+        else:
+            wrong_items.append({
+                "num": idx + 1,
+                "question": q_data.get("question", ""),
+                "your_choice": u_txt,
+                "correct_answer": c_txt,
+                "explanation": q_data.get("explanation", ""),
+            })
+
+    pct = int((correct_count / total) * 100) if total > 0 else 0
+    elapsed = int(min(float(sess.get("duration_min", 60)) * 60, max(1, time.time() - float(sess.get("start_ts", time.time())))))
+    status_hdr = "⌛ Time's Up! Exam Auto-Submitted" if timed_out else "🏁 Mock Exam Submitted!"
+    summary = (
+        f"{status_hdr}\n\n"
+        f"📘 Exam: {sess.get('title', 'Mock Exam')}\n"
+        f"📊 Score: {correct_count} / {total} ({pct}%)\n"
+        f"⏱️ Time Taken: {format_duration_hms(elapsed)}\n"
+        f"❌ Missed / Unanswered: {len(wrong_items)}"
+    )
+    if user and total > 0:
+        increment_user_quiz_stats(user, questions_count=len(answers), completed_inc=1)
+        log_user_activity(user, f"Finished Mock Exam '{sess.get('title', '')}': {correct_count}/{total} ({pct}%)")
+    return summary, wrong_items
+
+
+async def _finalize_mock_exam_from_bg(bot, chat_id: int, user, context_user_data: dict, timed_out: bool = True):
+    sess = context_user_data.get("mock_session")
+    if not isinstance(sess, dict) or not sess.get("active"):
+        return
+    sess["active"] = False
+    summary, wrong_items = _compute_mock_summary_text(sess, user, timed_out)
+    context_user_data["last_mock_wrong"] = wrong_items
+    kb = []
+    if wrong_items:
+        kb.append([InlineKeyboardButton(f"📖 Review Missed Questions ({len(wrong_items)})", callback_data="mock_review_0")])
+    kb.append([InlineKeyboardButton(TEXTS["btn_main_menu"], callback_data="main_menu")])
+    await bot.send_message(chat_id=chat_id, text=summary, reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def _finalize_mock_exam(update: Update, context: ContextTypes.DEFAULT_TYPE, timed_out: bool = False):
+    sess = context.user_data.get("mock_session")
+    if not isinstance(sess, dict) or not sess.get("active"):
+        await show_main_menu(update, context)
+        return
+    sess["active"] = False
+    summary, wrong_items = _compute_mock_summary_text(sess, update.effective_user, timed_out)
+    context.user_data["last_mock_wrong"] = wrong_items
+    kb = []
+    if wrong_items:
+        kb.append([InlineKeyboardButton(f"📖 Review Missed Questions ({len(wrong_items)})", callback_data="mock_review_0")])
+    kb.append([InlineKeyboardButton(TEXTS["btn_main_menu"], callback_data="main_menu")])
+    await edit_or_send(update, summary, InlineKeyboardMarkup(kb))
+
+
+async def open_adm_mock_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not can_user_access_module(update.effective_user, "quiz"):
+        await edit_or_send(update, "⛔ Access Denied.", InlineKeyboardMarkup([[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_home")]]))
+        return
+    clear_input_states(context)
+    kb = [
+        [InlineKeyboardButton("📚 Common (Eng, Math, Apt)", callback_data="adm_mk_st_common")],
+        [InlineKeyboardButton("🔬 Natural Science (Phy, Chem, Bio)", callback_data="adm_mk_st_nat")],
+        [InlineKeyboardButton("📖 Social Science (Geo, Hist, Econ)", callback_data="adm_mk_st_soc")],
+        [InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_home")],
+    ]
+    await edit_or_send(update, "⏱️ Manage Entrance Mock Exams\n\nSelect Category / Stream:", InlineKeyboardMarkup(kb))
 
 
 # ==========================================
@@ -2458,6 +2761,9 @@ async def show_admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYP
     if row2:
         keyboard.append(row2)
 
+    if can_user_access_module(user, "quiz"):
+        keyboard.append([InlineKeyboardButton("⏱️ Manage Mock Exams", callback_data="adm_mock")])
+
     if can_user_access_module(user, "admin"):
         keyboard.append([InlineKeyboardButton(TEXTS["btn_adm_admin"], callback_data="adm_admin")])
 
@@ -2468,6 +2774,12 @@ async def show_admin_dashboard(update: Update, context: ContextTypes.DEFAULT_TYP
         row3.append(InlineKeyboardButton(TEXTS["btn_adm_broadcast"], callback_data="adm_broadcast"))
     if row3:
         keyboard.append(row3)
+
+    if can_user_access_module(user, "status"):
+        keyboard.append([
+            InlineKeyboardButton("📜 Activity Log", callback_data="adm_actlog"),
+            InlineKeyboardButton("🏆 Top Active Users", callback_data="adm_topusers"),
+        ])
 
     keyboard.append([InlineKeyboardButton(TEXTS["btn_main_menu"], callback_data="main_menu")])
 
@@ -3399,6 +3711,151 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["quiz_index"] = target_idx
         await render_question(update, context)
 
+    # --- Entrance Mock Exam Flow ---
+    elif data == "menu_mock":
+        await open_mock_stream_menu(update, context)
+
+    elif data == "mock_resume":
+        await render_mock_question(update, context)
+
+    elif data.startswith("mock_st_"):
+        stream = data.split("_", 2)[2]
+        await open_mock_subject_menu(update, context, stream)
+
+    elif data.startswith("mock_sub_"):
+        parts = data.split("_")
+        stream, sub_code = parts[2], parts[3]
+        await open_mock_exam_list(update, context, stream, sub_code)
+
+    elif data.startswith("mock_pick_"):
+        parts = data.split("_", 4)
+        stream, sub_code, ex_id = parts[2], parts[3], parts[4]
+        ex_obj = db_get(f"/mock_exams/{stream}/{sub_code}/{ex_id}") or {}
+        qs = ex_obj.get("questions") or []
+        q_len = len(qs) if isinstance(qs, list) else len(qs.keys()) if isinstance(qs, dict) else 0
+        dur = int(ex_obj.get("duration_min", 60) or 60)
+        title = str(ex_obj.get("title", ex_id))
+        kb = [
+            [InlineKeyboardButton("🚀 Start Mock Exam Now", callback_data=f"mock_go_{stream}_{sub_code}_{ex_id}")],
+            [InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"mock_sub_{stream}_{sub_code}")],
+        ]
+        await edit_or_send(
+            update,
+            f"⏱️ {title}\n"
+            f"Subject: {MOCK_SUBJECT_LABELS.get(sub_code, sub_code.upper())}\n"
+            f"Questions: {q_len}\n"
+            f"Time Limit: {dur} minutes\n\n"
+            f"⚠️ Note: Once you start, the timer runs continuously (No Pause). You can submit early or it will auto-submit when time expires.",
+            InlineKeyboardMarkup(kb),
+        )
+
+    elif data.startswith("mock_go_"):
+        parts = data.split("_", 4)
+        stream, sub_code, ex_id = parts[2], parts[3], parts[4]
+        ex_obj = db_get(f"/mock_exams/{stream}/{sub_code}/{ex_id}") or {}
+        raw_qs = ex_obj.get("questions") or []
+        if isinstance(raw_qs, dict):
+            qs = [v for _, v in sorted(raw_qs.items()) if isinstance(v, dict)]
+        else:
+            qs = [v for v in raw_qs if isinstance(v, dict)]
+        if not qs:
+            await query.answer("⚠️ This exam has no questions.", show_alert=True)
+            return
+        dur = int(ex_obj.get("duration_min", 60) or 60)
+        title = str(ex_obj.get("title", ex_id))
+        now_ts = time.time()
+        end_ts = now_ts + (dur * 60)
+        sess_id = f"mk_{int(now_ts)}"
+        context.user_data["mock_session"] = {
+            "active": True,
+            "session_id": sess_id,
+            "stream": stream,
+            "subject": sub_code,
+            "exam_id": ex_id,
+            "title": title,
+            "questions": qs,
+            "answers": {},
+            "idx": 0,
+            "duration_min": dur,
+            "start_ts": now_ts,
+            "end_ts": end_ts,
+        }
+        log_user_activity(update.effective_user, f"Started Mock Exam '{title}' ({len(qs)} Qs, {dur} min)")
+        if update.effective_chat:
+            asyncio.create_task(
+                _mock_timer_watcher(context.bot, update.effective_chat.id, update.effective_user, context.user_data, sess_id, end_ts, dur)
+            )
+        await render_mock_question(update, context)
+
+    elif data.startswith("mock_ans_"):
+        parts = data.split("_")
+        q_idx, opt_idx = int(parts[2]), int(parts[3])
+        sess = context.user_data.get("mock_session")
+        if not isinstance(sess, dict) or not sess.get("active"):
+            await show_main_menu(update, context)
+            return
+        if time.time() >= float(sess.get("end_ts", 0)):
+            await _finalize_mock_exam(update, context, timed_out=True)
+            return
+        sess["answers"][q_idx] = opt_idx
+        if q_idx + 1 < len(sess.get("questions", [])):
+            sess["idx"] = q_idx + 1
+            await render_mock_question(update, context)
+        else:
+            await _finalize_mock_exam(update, context, timed_out=False)
+
+    elif data.startswith("mock_nav_"):
+        target_idx = int(data.split("_")[2])
+        sess = context.user_data.get("mock_session")
+        if isinstance(sess, dict) and sess.get("active"):
+            sess["idx"] = target_idx
+            await render_mock_question(update, context)
+
+    elif data == "mock_submit_confirm":
+        sess = context.user_data.get("mock_session") or {}
+        answered = len(sess.get("answers", {}))
+        total = len(sess.get("questions", []))
+        kb = [
+            [InlineKeyboardButton("✅ Yes, Submit Exam Now", callback_data="mock_submit_yes")],
+            [InlineKeyboardButton("⬅️ Return to Exam", callback_data="mock_resume")],
+        ]
+        await edit_or_send(
+            update,
+            f"⚠️ Confirm Submission\n\nYou have answered {answered} of {total} questions. Submit your mock exam now?",
+            InlineKeyboardMarkup(kb),
+        )
+
+    elif data == "mock_submit_yes":
+        await _finalize_mock_exam(update, context, timed_out=False)
+
+    elif data.startswith("mock_review_"):
+        page = int(data.split("_")[2])
+        wrong_items = context.user_data.get("last_mock_wrong") or []
+        if not wrong_items:
+            await show_main_menu(update, context)
+            return
+        per_page = 5
+        chunk = wrong_items[page * per_page : (page + 1) * per_page]
+        lines = [f"📖 Missed Questions ({page * per_page + 1}-{page * per_page + len(chunk)} of {len(wrong_items)})\n"]
+        for it in chunk:
+            lines.append(
+                f"Q{it['num']}. {it['question']}\n"
+                f"❌ Yours: {it['your_choice']}\n"
+                f"✅ Correct: {it['correct_answer']}"
+                + (f"\n💡 {it['explanation']}" if it.get("explanation") else "")
+                + "\n"
+            )
+        kb = []
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"mock_review_{page - 1}"))
+        if (page + 1) * per_page < len(wrong_items):
+            nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"mock_review_{page + 1}"))
+        if nav:
+            kb.append(nav)
+        kb.append([InlineKeyboardButton(TEXTS["btn_main_menu"], callback_data="main_menu")])
+        await send_long_text(update, "\n".join(lines), InlineKeyboardMarkup(kb))
+
     # --- Result Flow (with Stream Separation & Clear Quiz History) ---
     elif data == "menu_result":
         await open_result_menu(update, context)
@@ -3913,6 +4370,126 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_home")]]
             await send_long_text(update, "\n".join(lines), InlineKeyboardMarkup(kb))
+
+        # --- ACTIVITY LOG & TOP ACTIVE USERS ---
+        elif data == "adm_actlog":
+            if not can_user_access_module(update.effective_user, "status"):
+                await query.answer("⛔ Access Denied.", show_alert=True)
+                return
+            logs = db_get("/activity_logs_recent") or []
+            lines = ["📜 Recent User Activity Log (Latest 25)\n"]
+            if not isinstance(logs, list) or not logs:
+                lines.append("No activity recorded yet.")
+            else:
+                for idx, lg in enumerate(logs[:25], 1):
+                    if isinstance(lg, dict):
+                        uname = f" ({lg.get('username')})" if lg.get("username") else ""
+                        lines.append(f"{idx}. {lg.get('name', 'User')}{uname}\n   • {lg.get('action', '')} — {lg.get('time', '')}")
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_home")]]
+            await send_long_text(update, "\n".join(lines), InlineKeyboardMarkup(kb))
+
+        elif data == "adm_topusers":
+            if not can_user_access_module(update.effective_user, "status"):
+                await query.answer("⛔ Access Denied.", show_alert=True)
+                return
+            stats_root = db_get("/user_stats") or {}
+            ranked = []
+            if isinstance(stats_root, dict):
+                for uid_k, st_obj in stats_root.items():
+                    if isinstance(st_obj, dict):
+                        ranked.append((
+                            int(st_obj.get("total_seconds", 0) or 0),
+                            int(st_obj.get("questions_answered", 0) or 0),
+                            int(st_obj.get("quizzes_completed", 0) or 0),
+                            str(st_obj.get("name") or uid_k),
+                            str(st_obj.get("username") or ""),
+                        ))
+            ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            lines = ["🏆 Top Active Users (By Time Spent & Questions)\n"]
+            if not ranked:
+                lines.append("No usage statistics recorded yet.")
+            else:
+                for pos, (secs, qs_cnt, done_cnt, nm, unm) in enumerate(ranked[:20], 1):
+                    medal = "🥇" if pos == 1 else "🥈" if pos == 2 else "🥉" if pos == 3 else f"{pos}."
+                    u_tag = f" (@{unm})" if unm else ""
+                    lines.append(f"{medal} {nm}{u_tag} — ⏱️ {format_duration_hms(secs)} | 📝 {qs_cnt} Qs ({done_cnt} completed)")
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_home")]]
+            await send_long_text(update, "\n".join(lines), InlineKeyboardMarkup(kb))
+
+        # --- MANAGE MOCK EXAMS ---
+        elif data == "adm_mock":
+            await open_adm_mock_menu(update, context)
+
+        elif data.startswith("adm_mk_st_"):
+            stream = data.split("_", 3)[3]
+            subs = MOCK_SUBJECTS.get(stream, [])
+            kb = [[InlineKeyboardButton(MOCK_SUBJECT_LABELS.get(sc, sc.upper()), callback_data=f"adm_mk_sub_{stream}_{sc}")] for sc in subs]
+            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data="adm_mock")])
+            await edit_or_send(update, "⏱️ Manage Mock Exams — Select Subject:", InlineKeyboardMarkup(kb))
+
+        elif data.startswith("adm_mk_sub_"):
+            parts = data.split("_")
+            stream, sub_code = parts[3], parts[4]
+            exams = db_get(f"/mock_exams/{stream}/{sub_code}") or {}
+            kb: list[list[InlineKeyboardButton]] = [
+                [InlineKeyboardButton("➕ Add New Mock Exam (.docx / .txt)", callback_data=f"adm_mk_add_{stream}_{sub_code}")],
+            ]
+            if isinstance(exams, dict):
+                for ex_id, ex_obj in exams.items():
+                    if not isinstance(ex_obj, dict):
+                        continue
+                    rel_icon = "🟢" if ex_obj.get("released", True) else "🔴"
+                    title = str(ex_obj.get("title", ex_id))
+                    dur = int(ex_obj.get("duration_min", 60) or 60)
+                    kb.append([InlineKeyboardButton(f"{rel_icon} {title} ({dur} min)", callback_data=f"adm_mk_pick_{stream}_{sub_code}_{ex_id}")])
+            kb.append([InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_st_{stream}")])
+            await edit_or_send(update, f"⏱️ {MOCK_SUBJECT_LABELS.get(sub_code, sub_code.upper())} Mock Exams:", InlineKeyboardMarkup(kb))
+
+        elif data.startswith("adm_mk_add_"):
+            parts = data.split("_")
+            stream, sub_code = parts[3], parts[4]
+            clear_input_states(context)
+            context.user_data["adm_state"] = {"action": "mock_add_title", "stream": stream, "subject": sub_code}
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_sub_{stream}_{sub_code}")]]
+            await edit_or_send(update, "⏱️ Add Mock Exam (Step 1/3)\n\n✍️ Enter Exam Title (e.g., 2016 E.C Entrance Exam):", InlineKeyboardMarkup(kb))
+
+        elif data.startswith("adm_mk_pick_"):
+            parts = data.split("_", 5)
+            stream, sub_code, ex_id = parts[3], parts[4], parts[5]
+            ex_obj = db_get(f"/mock_exams/{stream}/{sub_code}/{ex_id}") or {}
+            if not isinstance(ex_obj, dict) or not ex_obj:
+                await open_adm_mock_menu(update, context)
+                return
+            qs = ex_obj.get("questions") or []
+            q_len = len(qs) if isinstance(qs, list) else len(qs.keys()) if isinstance(qs, dict) else 0
+            rel_txt = "Released 🟢" if ex_obj.get("released", True) else "Hidden 🔴"
+            kb = [
+                [InlineKeyboardButton("🔄 Toggle Release / Hide", callback_data=f"adm_mk_tog_{stream}_{sub_code}_{ex_id}")],
+                [InlineKeyboardButton("🗑 Delete Mock Exam", callback_data=f"adm_mk_del_{stream}_{sub_code}_{ex_id}")],
+                [InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_sub_{stream}_{sub_code}")],
+            ]
+            await edit_or_send(
+                update,
+                f"⏱️ Mock Exam Details\n\nTitle: {ex_obj.get('title', ex_id)}\nQuestions: {q_len}\nDuration: {ex_obj.get('duration_min', 60)} min\nStatus: {rel_txt}",
+                InlineKeyboardMarkup(kb),
+            )
+
+        elif data.startswith("adm_mk_tog_"):
+            parts = data.split("_", 5)
+            stream, sub_code, ex_id = parts[3], parts[4], parts[5]
+            ex_obj = db_get(f"/mock_exams/{stream}/{sub_code}/{ex_id}") or {}
+            new_rel = not bool(ex_obj.get("released", True))
+            db_patch(f"/mock_exams/{stream}/{sub_code}/{ex_id}", {"released": new_rel})
+            await query.answer("Updated!", show_alert=False)
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_sub_{stream}_{sub_code}")]]
+            await edit_or_send(update, f"✅ Mock exam status updated to: {'Released 🟢' if new_rel else 'Hidden 🔴'}", InlineKeyboardMarkup(kb))
+
+        elif data.startswith("adm_mk_del_"):
+            parts = data.split("_", 5)
+            stream, sub_code, ex_id = parts[3], parts[4], parts[5]
+            db_delete(f"/mock_exams/{stream}/{sub_code}/{ex_id}")
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_sub_{stream}_{sub_code}")]]
+            await edit_or_send(update, "✅ Mock exam deleted.", InlineKeyboardMarkup(kb))
 
         # --- BROADCAST (RICH MEDIA + EDIT / DELETE) ---
         elif data == "adm_broadcast":
@@ -6074,7 +6651,7 @@ async def handle_document_messages(update: Update, context: ContextTypes.DEFAULT
         await show_broadcast_draft_options(update, context)
         return
 
-    if action not in ("add_students_file", "upload_result_file", "each_subject_file_upload", "qz_add_questions_file"):
+    if action not in ("add_students_file", "upload_result_file", "each_subject_file_upload", "qz_add_questions_file", "mock_add_file"):
         return
 
     if not is_authorized_admin(update.effective_user):
@@ -6082,8 +6659,8 @@ async def handle_document_messages(update: Update, context: ContextTypes.DEFAULT
 
     doc = update.message.document
     filename = doc.file_name or "upload.xlsx"
-    grade = state["grade"]
-    stream = state["stream"]
+    grade = state.get("grade", "12")
+    stream = state.get("stream", "common")
 
     await delete_user_message(update)
 
@@ -6094,6 +6671,48 @@ async def handle_document_messages(update: Update, context: ContextTypes.DEFAULT
         raw_bytes = bio.getvalue()
     except Exception as e:
         await update.message.reply_text(f"⚠️ Could not download file: {e}")
+        return
+
+    if action == "mock_add_file":
+        sub_code = state["subject"]
+        title = state["title"]
+        duration_min = int(state["duration_min"])
+        try:
+            doc_text = extract_lines_from_quiz_document(raw_bytes, filename)
+        except Exception as e:
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_sub_{stream}_{sub_code}")]]
+            await update.message.reply_text(f"⚠️ Could not read document: {e}", reply_markup=InlineKeyboardMarkup(kb))
+            return
+
+        valid_qs, errs = parse_quiz_questions_from_text(doc_text)
+        if errs:
+            err_preview = "\n".join(f"• {er}" for er in errs[:15])
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_sub_{stream}_{sub_code}")]]
+            await send_long_text(
+                update,
+                f"⚠️ Found {len(errs)} formatting issue(s):\n\n{err_preview}\n\n(Valid questions: {len(valid_qs)}). Please fix and re-upload.",
+                InlineKeyboardMarkup(kb),
+            )
+            return
+        if not valid_qs:
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_sub_{stream}_{sub_code}")]]
+            await update.message.reply_text("⚠️ No valid questions found in that document.", reply_markup=InlineKeyboardMarkup(kb))
+            return
+
+        ex_id = f"exam_{int(time.time())}"
+        db_put(f"/mock_exams/{stream}/{sub_code}/{ex_id}", {
+            "title": title,
+            "duration_min": duration_min,
+            "released": True,
+            "questions": valid_qs,
+            "created_at": datetime.utcnow().isoformat(),
+        })
+        clear_input_states(context)
+        kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_sub_{stream}_{sub_code}")]]
+        await update.message.reply_text(
+            f"✅ Mock Exam '{title}' Saved & Released!\n• Questions: {len(valid_qs)}\n• Time Limit: {duration_min} minutes",
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
         return
 
     if action == "qz_add_questions_file":
@@ -6462,6 +7081,35 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             clear_input_states(context)
             kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_qz_qpick_{grade}_{stream}_{sub_code}_{unit_key}_{q_key}")]]
             await update.message.reply_text("✅ Question updated!", reply_markup=InlineKeyboardMarkup(kb))
+            return
+
+        # --- Mock Exam creation text steps ---
+        if action == "mock_add_title":
+            stream, sub_code = adm_state["stream"], adm_state["subject"]
+            title_clean = raw_text.strip()
+            if not title_clean:
+                await update.message.reply_text("⚠️ Please enter a valid exam title:")
+                return
+            context.user_data["adm_state"] = {"action": "mock_add_duration", "stream": stream, "subject": sub_code, "title": title_clean}
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_sub_{stream}_{sub_code}")]]
+            await update.message.reply_text(
+                f"⏱️ Add Mock Exam (Step 2/3)\nTitle: {title_clean}\n\n✍️ Enter the time limit in MINUTES (e.g., 120 or 90):",
+                reply_markup=InlineKeyboardMarkup(kb),
+            )
+            return
+
+        if action == "mock_add_duration":
+            stream, sub_code, title_clean = adm_state["stream"], adm_state["subject"], adm_state["title"]
+            if not raw_text.strip().isdigit() or int(raw_text.strip()) <= 0:
+                await update.message.reply_text("⚠️ Please enter a positive number of minutes (e.g., 90):")
+                return
+            dur = int(raw_text.strip())
+            context.user_data["adm_state"] = {"action": "mock_add_file", "stream": stream, "subject": sub_code, "title": title_clean, "duration_min": dur}
+            kb = [[InlineKeyboardButton(TEXTS["btn_back"], callback_data=f"adm_mk_sub_{stream}_{sub_code}")]]
+            await update.message.reply_text(
+                f"⏱️ Add Mock Exam (Step 3/3)\nTitle: {title_clean}\nDuration: {dur} minutes\n\n📄 Now upload the solved .docx or .txt file:",
+                reply_markup=InlineKeyboardMarkup(kb),
+            )
             return
 
         # --- Broadcast text, channel add & edit ---
