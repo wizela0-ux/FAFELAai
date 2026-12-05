@@ -1,4 +1,4 @@
-
+```python
 from datetime import datetime
 import asyncio
 import csv
@@ -1643,6 +1643,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if arg == "result":
         await open_result_menu(update, context)
+        return
+    if arg == "mock":
+        await open_mock_stream_menu(update, context)
+        return
+    if arg == "support":
+        await open_support_menu(update, context)
         return
     await show_main_menu(update, context)
 
@@ -6437,19 +6443,27 @@ async def handle_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 11. MEDIA / DOCUMENT & TEXT INPUT HANDLERS
 # ==========================================
 def _build_broadcast_reply_markup(cta_mode: str, is_channel: bool = False, bot_username: str = "") -> InlineKeyboardMarkup | None:
-    if cta_mode not in ("quiz", "result", "both"):
+    if cta_mode not in ("quiz", "mock", "result", "support", "both", "qm"):
         return None
     buttons: list[list[InlineKeyboardButton]] = []
     if is_channel and bot_username:
-        if cta_mode in ("quiz", "both"):
+        if cta_mode in ("quiz", "both", "qm"):
             buttons.append([InlineKeyboardButton("📝 Start Quiz", url=f"https://t.me/{bot_username}?start=quiz")])
+        if cta_mode in ("mock", "qm"):
+            buttons.append([InlineKeyboardButton("⏱️ Mock Exam", url=f"https://t.me/{bot_username}?start=mock")])
         if cta_mode in ("result", "both"):
             buttons.append([InlineKeyboardButton("📊 See Your Result", url=f"https://t.me/{bot_username}?start=result")])
+        if cta_mode == "support":
+            buttons.append([InlineKeyboardButton("💬 Give Feedback", url=f"https://t.me/{bot_username}?start=support")])
     else:
-        if cta_mode in ("quiz", "both"):
+        if cta_mode in ("quiz", "both", "qm"):
             buttons.append([InlineKeyboardButton("📝 Start Quiz", callback_data="menu_quiz")])
+        if cta_mode in ("mock", "qm"):
+            buttons.append([InlineKeyboardButton("⏱️ Mock Exam", callback_data="menu_mock")])
         if cta_mode in ("result", "both"):
             buttons.append([InlineKeyboardButton("📊 See Your Result", callback_data="menu_result")])
+        if cta_mode == "support":
+            buttons.append([InlineKeyboardButton("💬 Give Feedback", callback_data="menu_support")])
     return InlineKeyboardMarkup(buttons) if buttons else None
 
 
@@ -6462,8 +6476,11 @@ async def show_broadcast_draft_options(update: Update, context: ContextTypes.DEF
     cta_labels = {
         "none": "No Button",
         "quiz": "📝 Start Quiz",
+        "mock": "⏱️ Mock Exam",
         "result": "📊 See Your Result",
+        "support": "💬 Give Feedback",
         "both": "📝 Start Quiz + 📊 See Your Result",
+        "qm": "📝 Start Quiz + ⏱️ Mock Exam",
     }
     tgt_labels = {
         "all": f"👥 Users + 📡 Channels/Groups ({ch_count})",
@@ -6477,10 +6494,17 @@ async def show_broadcast_draft_options(update: Update, context: ContextTypes.DEF
     kb = [
         [
             InlineKeyboardButton(mark("quiz", cta_mode, "📝 Start Quiz"), callback_data="adm_bc_cta_quiz"),
-            InlineKeyboardButton(mark("result", cta_mode, "📊 See Your Result"), callback_data="adm_bc_cta_result"),
+            InlineKeyboardButton(mark("mock", cta_mode, "⏱️ Mock Exam"), callback_data="adm_bc_cta_mock"),
         ],
         [
-            InlineKeyboardButton(mark("both", cta_mode, "📝 + 📊 Both"), callback_data="adm_bc_cta_both"),
+            InlineKeyboardButton(mark("result", cta_mode, "📊 See Result"), callback_data="adm_bc_cta_result"),
+            InlineKeyboardButton(mark("support", cta_mode, "💬 Feedback"), callback_data="adm_bc_cta_support"),
+        ],
+        [
+            InlineKeyboardButton(mark("qm", cta_mode, "📝 + ⏱️ Quiz & Mock"), callback_data="adm_bc_cta_qm"),
+            InlineKeyboardButton(mark("both", cta_mode, "📝 + 📊 Quiz & Result"), callback_data="adm_bc_cta_both"),
+        ],
+        [
             InlineKeyboardButton(mark("none", cta_mode, "❌ No Button"), callback_data="adm_bc_cta_none"),
         ],
         [InlineKeyboardButton(mark("all", target_mode, f"👥 Users + 📡 Channels ({ch_count})"), callback_data="adm_bc_tgt_all")],
