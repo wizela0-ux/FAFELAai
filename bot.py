@@ -1,4 +1,4 @@
-
+```python
 from datetime import datetime
 import asyncio
 import csv
@@ -1231,6 +1231,13 @@ def parse_quiz_questions_from_text(raw_text: str) -> tuple[list[dict], list[str]
             if m_opt:
                 letter = m_opt.group(1).upper()
                 body = m_opt.group(2).strip()
+                if (not options_raw and letter != "A") or re.fullmatch(r"[_\.\-\s…]+", body):
+                    if not options_raw:
+                        q_lines.append(ln)
+                    else:
+                        prev_l, prev_b, prev_s = options_raw[-1]
+                        options_raw[-1] = (prev_l, f"{prev_b} {ln}", prev_s)
+                    continue
                 starred = False
                 if body.endswith("*") or body.endswith("✅"):
                     starred = True
@@ -1255,6 +1262,13 @@ def parse_quiz_questions_from_text(raw_text: str) -> tuple[list[dict], list[str]
                 prev_l, prev_b, prev_s = options_raw[-1]
                 options_raw[-1] = (prev_l, f"{prev_b} {ln}", prev_s)
 
+        a_indices = [i for i, (ltr, _, _) in enumerate(options_raw) if ltr == "A"]
+        if len(a_indices) > 1:
+            last_a = a_indices[-1]
+            for ltr, body, _ in options_raw[:last_a]:
+                q_lines.append(f"{ltr}: {body}")
+            options_raw = options_raw[last_a:]
+
         q_text = " ".join(q_lines).strip()
         m_qnum = q_start_re.match(q_text)
         if m_qnum:
@@ -1276,7 +1290,7 @@ def parse_quiz_questions_from_text(raw_text: str) -> tuple[list[dict], list[str]
         letters_list: list[str] = []
 
         for idx_o, (ltr, body, starred) in enumerate(options_raw):
-            formatted_options.append(f"{ltr}) {body}")
+            formatted_options.append(f"{chr(65 + idx_o)}) {body}")
             letters_list.append(ltr.upper())
             if starred and correct_idx is None:
                 correct_idx = idx_o
