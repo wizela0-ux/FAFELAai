@@ -1,4 +1,4 @@
-
+```python
 from datetime import datetime
 import asyncio
 import csv
@@ -1647,9 +1647,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if arg == "mock":
         await open_mock_stream_menu(update, context)
         return
-        if arg == "feedback":
+    if arg == "support":
+        await open_support_menu(update, context)
+        return
+    if arg == "feedback":
         await prompt_feedback_input(update, context)
         return
+    await show_main_menu(update, context)
 
 
 async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6451,10 +6455,9 @@ def _build_broadcast_reply_markup(cta_mode: str, is_channel: bool = False, bot_u
         if cta_mode in ("mock", "qm"):
             buttons.append([InlineKeyboardButton("⏱️ Mock Exam", url=f"https://t.me/{bot_username}?start=mock")])
         if cta_mode in ("result", "both"):
-             if cta_mode == "support":
             buttons.append([InlineKeyboardButton("📊 See Your Result", url=f"https://t.me/{bot_username}?start=result")])
-        buttons.append([InlineKeyboardButton("💬 Give Feedback", url=f"https://t.me/{bot_username}?start=feedback")])
-
+        if cta_mode == "support":
+            buttons.append([InlineKeyboardButton("💬 Give Feedback", url=f"https://t.me/{bot_username}?start=feedback")])
     else:
         if cta_mode in ("quiz", "both", "qm"):
             buttons.append([InlineKeyboardButton("📝 Start Quiz", callback_data="menu_quiz")])
@@ -6464,7 +6467,6 @@ def _build_broadcast_reply_markup(cta_mode: str, is_channel: bool = False, bot_u
             buttons.append([InlineKeyboardButton("📊 See Your Result", callback_data="menu_result")])
         if cta_mode == "support":
             buttons.append([InlineKeyboardButton("💬 Give Feedback", callback_data="about_feedback")])
-
     return InlineKeyboardMarkup(buttons) if buttons else None
 
 
