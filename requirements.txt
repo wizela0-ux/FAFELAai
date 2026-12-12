@@ -5,3 +5,4 @@ flask
 python-telegram-bot
 openpyxl
 python-docx
+python-telegram-bot>=22.7
